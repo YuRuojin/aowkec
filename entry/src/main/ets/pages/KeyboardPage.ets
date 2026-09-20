@@ -1,0 +1,1619 @@
+import {
+  inputLetter, inputBackspace, inputSelectCandidate, inputSpaceOrCommit,
+  inputReturn, inputClear, inputCommitRaw, hideKeyboard, inputComma, inputPeriod,
+  inputEnglishLetter, inputEnglishBackspace, inputEnglishSpace, inputEnglishReturn,
+  inputEnglishComma, inputEnglishPeriod, inputDirectText,
+  deleteOneChar, clearAllText, clearBuffer,
+  switchToEnglishMode, switchToChineseMode,
+  setOnRefresh, getCandidates, getBuffer, setOnToolbarLayer, isEnglishMode, ToolbarLayer,
+  resolveAndInputSubSymbol, isSingleQuoteOpen, isDoubleQuoteOpen, refreshInputState
+} from '../common/InputState';
+import { initHapticSettings, refreshHapticSettings, triggerConfiguredHaptic } from '../common/HapticSettings';
+import { hilog } from '@kit.PerformanceAnalysisKit';
+import { getTableMode, useTigerTable, useTigressTable, usePinyinTable, TableMode } from '../common/CodeTable';
+import { SYMBOL_CATEGORIES } from '../common/Symbols';
+import { BusinessError } from '@kit.BasicServicesKit';
+import {
+  clearClipboardHistory, getClipboardItems,
+  removeClipboardItem, subscribeClipboardChange
+} from '../common/ClipboardHistory';
+import {
+  hasUnreadClipboard, readCurrentPasteboard,
+  markClipboardRead,
+  subscribeUnreadClipboard
+} from '../common/ClipboardManager';
+
+interface KeyDef {
+  label: string;
+  sub: string;
+  code: string;
+  width: number;
+  isFunc: boolean;
+}
+
+const ROW_Q: KeyDef[] = [
+  { label: 'q', sub: '1', code: 'q', width: 1, isFunc: false },
+  { label: 'w', sub: '2', code: 'w', width: 1, isFunc: false },
+  { label: 'e', sub: '3', code: 'e', width: 1, isFunc: false },
+  { label: 'r', sub: '4', code: 'r', width: 1, isFunc: false },
+  { label: 't', sub: '5', code: 't', width: 1, isFunc: false },
+  { label: 'y', sub: '6', code: 'y', width: 1, isFunc: false },
+  { label: 'u', sub: '7', code: 'u', width: 1, isFunc: false },
+  { label: 'i', sub: '8', code: 'i', width: 1, isFunc: false },
+  { label: 'o', sub: '9', code: 'o', width: 1, isFunc: false },
+  { label: 'p', sub: '0', code: 'p', width: 1, isFunc: false },
+];
+
+const ROW_A: KeyDef[] = [
+  { label: 'a', sub: '@', code: 'a', width: 1, isFunc: false },
+  { label: 's', sub: '*', code: 's', width: 1, isFunc: false },
+  { label: 'd', sub: '+', code: 'd', width: 1, isFunc: false },
+  { label: 'f', sub: '-', code: 'f', width: 1, isFunc: false },
+  { label: 'g', sub: '=', code: 'g', width: 1, isFunc: false },
+  { label: 'h', sub: '/', code: 'h', width: 1, isFunc: false },
+  { label: 'j', sub: '#', code: 'j', width: 1, isFunc: false },
+  { label: 'k', sub: '(', code: 'k', width: 1, isFunc: false },
+  { label: 'l', sub: ')', code: 'l', width: 1, isFunc: false },
+];
+
+const ROW_Z: KeyDef[] = [
+  { label: '⇧', sub: '', code: '', width: 1.5, isFunc: true },
+  { label: 'z', sub: "'", code: 'z', width: 1, isFunc: false },
+  { label: 'x', sub: ':', code: 'x', width: 1, isFunc: false },
+  { label: 'c', sub: '"', code: 'c', width: 1, isFunc: false },
+  { label: 'v', sub: '?', code: 'v', width: 1, isFunc: false },
+  { label: 'b', sub: '!', code: 'b', width: 1, isFunc: false },
+  { label: 'n', sub: '~', code: 'n', width: 1, isFunc: false },
+  { label: 'm', sub: '`', code: 'm', width: 1, isFunc: false },
+  { label: '⌫', sub: '', code: '', width: 1.5, isFunc: true },
+];
+
+const SWIPE_THRESHOLD = 18;
+const LONG_PRESS_MS = 500;
+
+const KAOMOJI_LIST: string[] = [
+  '(=＾・ω・＾=)',
+  '(´・ω・｀)',
+  '(｀・ω・´)',
+  '(✿◕‿◕)',
+  '(◕ᴗ◕✿)',
+  '(≧▽≦)',
+  '(・∀・)',
+  '(◡ ω ◡)',
+  '(^_^)',
+  '(^-^)',
+  '(^o^)',
+  '(T_T)',
+  '(ToT)',
+  '(>_<)',
+  '(╥﹏╥)',
+  '(╯°□°）╯︵ ┻━┻',
+  '┬─┬ ノ( ゜-゜ノ)',
+  'ʕ•ᴥ•ʔ',
+  '(◍•ᴗ•◍)',
+  '(´｡• ᵕ •｡`)',
+  '(｡•̀ᴗ-)✧',
+  '(・_・;)',
+  'Σ(°△°|||)',
+  '＼(^o^)／',
+  '♪(´ε｀ )',
+  '(￣▽￣)ノ',
+  '(・へ・)',
+  '(つ≧▽≦)つ',
+  '(´;︵;`)',
+  '¯\\_(ツ)_/¯',
+  '(ᵔᴥᵔ)',
+  'ฅ^•ﻌ•^ฅ',
+];
+
+const CHINESE_SPACE_LABEL = '(=^・ω・^=)';
+const ENGLISH_SPACE_LABEL = '(=^-ω-^=)';
+const SYMBOL_CATEGORY_NAMES: string[] = ['最近', '数字', '括号', '数学', '序号', '希腊', '图形'];
+
+@Entry
+@Component
+struct KeyboardPage {
+  @State candidates: string[] = [];
+  @State codeBuffer: string = '';
+  @State toolbarLayer: ToolbarLayer = ToolbarLayer.COLLAPSED;
+  @State isArrowRotated: boolean = false;
+  @State englishMode: boolean = false;
+  @State singleQuoteOpen: boolean = false;
+  @State doubleQuoteOpen: boolean = false;
+  @State showModeMenu: boolean = false;
+  @State currentMode: TableMode = 'tiger';
+  @State symbolCategoryIndex: number = 0;
+
+  // Bubble state
+  @State bubbleVisible: boolean = false;
+  @State bubblePrimary: string = '';
+  @State bubbleSub: string = '';
+  @State bubbleShowSub: boolean = false;
+  @State bubbleTwoChar: boolean = false;
+  @State bubbleHighlightPrimary: boolean = false;
+  @State bubbleCenterX: number = 0;
+  @State bubbleTop: number = 0;
+  @State stackGlobalX: number = 0;
+  @State stackGlobalY: number = 0;
+
+  // Adaptive key dimensions
+  @State keyHeight: number = 52;
+  @State gapSize: number = 5;
+  @State radiusSize: number = 7;
+  @State bubbleW: number = 56;
+  @State bubbleH: number = 56;
+  @State bubbleTwoW: number = 96;
+  @State bubbleTwoH: number = 56;
+  @State bubbleGapSize: number = 6;
+  @State bubbleRadius: number = 10;
+
+  // Touch tracking (non-reactive)
+  private activeKeyTag: string = '';
+  private fingerStartY: number = 0;
+  private fingerStartX: number = 0;
+  private suppressClick: boolean = false;
+  private longPressTimerId: number = -1;
+
+  // Backspace long-press / swipe state
+  private backspaceTimer: number = -1;
+  private rapidDeleteInterval: number = -1;
+  private backspaceStartY: number = 0;
+  private backspaceSwiped: boolean = false;
+  private rapidDeleteActive: boolean = false;
+  private fontRegistered: boolean = false;
+
+  // Clipboard panel state
+  @State clipboardItems: string[] = [];
+  @State clipboardHasNew: boolean = false;
+  private clipboardUnsubscribe: (() => void) | null = null;
+  private unreadUnsubscribe: (() => void) | null = null;
+
+  aboutToAppear(): void {
+    const hostContext = this.getUIContext().getHostContext();
+    if (hostContext) {
+      initHapticSettings(hostContext);
+    }
+    this.registerFonts();
+    this.currentMode = getTableMode();
+    setOnRefresh(() => {
+      this.candidates = getCandidates();
+      this.codeBuffer = getBuffer();
+      this.englishMode = isEnglishMode();
+      this.singleQuoteOpen = isSingleQuoteOpen();
+      this.doubleQuoteOpen = isDoubleQuoteOpen();
+    });
+    setOnToolbarLayer((layer: ToolbarLayer) => {
+      this.toolbarLayer = layer;
+    });
+    this.clipboardItems = getClipboardItems();
+    this.clipboardHasNew = hasUnreadClipboard();
+    this.clipboardUnsubscribe = subscribeClipboardChange((items: string[]) => {
+      this.clipboardItems = items;
+    });
+    this.unreadUnsubscribe = subscribeUnreadClipboard((hasNew: boolean) => {
+      this.clipboardHasNew = hasNew;
+    });
+    refreshInputState();
+  }
+
+  aboutToDisappear(): void {
+    if (this.clipboardUnsubscribe) {
+      this.clipboardUnsubscribe();
+      this.clipboardUnsubscribe = null;
+    }
+    if (this.unreadUnsubscribe) {
+      this.unreadUnsubscribe();
+      this.unreadUnsubscribe = null;
+    }
+  }
+
+  /**
+   * 处理 PasteButton 临时授权结果：成功才读取剪贴板并插入。
+   * 由 buildClipboardPanel() 中 PasteButton.onClick 调用。
+   */
+  private handlePasteButtonResult(result: PasteButtonOnClickResult): void {
+    if (result !== PasteButtonOnClickResult.SUCCESS) {
+      hilog.warn(0x0001, 'KeyboardPage', 'PasteButton result: %{public}d', result);
+      return;
+    }
+    readCurrentPasteboard().then((text: string) => {
+      if (text.length > 0) {
+        inputDirectText(text);
+        this.playHaptic();
+        this.getUIContext().animateTo({ duration: 200 }, () => {
+          this.toolbarLayer = this.englishMode ? ToolbarLayer.ENGLISH : ToolbarLayer.COLLAPSED;
+        });
+      }
+    }).catch((err: BusinessError) => {
+      hilog.warn(0x0001, 'KeyboardPage', 'readCurrentPasteboard failed: %{public}s', err.message ?? '');
+    });
+  }
+
+  /**
+   * 是否顶替工具栏/输入栏那一行显示粘贴板预览。
+   * 仅在默认/英文/展开层显示，不抢候选/粘贴板/符号/emoji 面板的位置。
+   */
+  private shouldShowClipboardPreviewInline(): boolean {
+    if (this.showModeMenu) {
+      return false;
+    }
+    if (!this.clipboardHasNew) {
+      return false;
+    }
+    return this.toolbarLayer === ToolbarLayer.COLLAPSED ||
+      this.toolbarLayer === ToolbarLayer.ENGLISH ||
+      this.toolbarLayer === ToolbarLayer.EXPANDED;
+  }
+
+  /**
+   * 取预览文本。
+   * 这里只能展示缓存版本（per-device），鸿蒙多端粘贴板共享把"系统当前最新内容"同步过来后，
+   * 如果本地缓存还没更新（典型场景：另一台设备刚复制），缓存值可能与系统当前值不同。
+   * 这种情况下用户需点击行内的 PasteButton 走 10s 临时授权读取并上屏最新内容。
+   */
+  private getClipboardPreviewText(): string {
+    if (this.clipboardItems.length > 0) {
+      const first = this.clipboardItems[0];
+      return this.previewText(first);
+    }
+    return '剪贴板有新的内容可粘贴';
+  }
+
+  /**
+   * 点击预览文字直接上屏：上屏缓存最新一条并标记已读（一次性）。
+   * 没缓存时跳到粘贴板面板。
+   */
+  private clickClipboardPreview(): void {
+    this.playHaptic();
+    if (this.clipboardItems.length > 0) {
+      const text = this.clipboardItems[0];
+      inputDirectText(text);
+      this.dismissClipboardPreview();
+      this.getUIContext().animateTo({ duration: 200 }, () => {
+        this.toolbarLayer = this.englishMode ? ToolbarLayer.ENGLISH : ToolbarLayer.COLLAPSED;
+      });
+    } else {
+      this.toolbarLayer = ToolbarLayer.CLIPBOARD;
+    }
+  }
+
+  /**
+   * 预览行内 PasteButton 的回调：用户主动点击触发 10s 临时授权，
+   * 读取系统当前最新内容（覆盖多端同步场景下的本地缓存）并上屏。
+   * readCurrentPasteboard 内部已经把 changeCount 同步到 stored 并清 gUnread，等价于一次性。
+   */
+  private handlePreviewPasteButtonResult(result: PasteButtonOnClickResult): void {
+    if (result !== PasteButtonOnClickResult.SUCCESS) {
+      hilog.warn(0x0001, 'KeyboardPage', 'Preview PasteButton result: %{public}d', result);
+      return;
+    }
+    this.playHaptic();
+    readCurrentPasteboard().then((text: string) => {
+      if (text.length > 0) {
+        inputDirectText(text);
+      }
+      this.dismissClipboardPreview();
+      this.getUIContext().animateTo({ duration: 200 }, () => {
+        this.toolbarLayer = this.englishMode ? ToolbarLayer.ENGLISH : ToolbarLayer.COLLAPSED;
+      });
+    }).catch((err: BusinessError) => {
+      hilog.warn(0x0001, 'KeyboardPage', 'Preview readCurrentPasteboard failed: %{public}s', err.message ?? '');
+      this.dismissClipboardPreview();
+    });
+  }
+
+  /**
+   * 取消预览：把系统 changeCount 同步到 stored，清 gUnread，触发订阅回调让 keyboardHasNew=false。
+   * 不读剪贴板内容（比 markClipboardRead 读 getChangeCount 更轻）。
+   * 工具栏的展开/收起等 toolbarLayer 不动，只把这一行"一次性"的提示抹掉。
+   */
+  private dismissClipboardPreview(): void {
+    markClipboardRead();
+  }
+
+  private registerFonts(): void {
+    if (this.fontRegistered) {
+      return;
+    }
+    this.fontRegistered = true;
+    try {
+      const uiFont = this.getUIContext().getFont();
+      uiFont.registerFont({ familyName: 'THFeon', familySrc: $rawfile('fonts/TH-Feon.ttf') });
+      uiFont.registerFont({ familyName: 'TigerEmoji', familySrc: $rawfile('fonts/NotoColorEmoji-Regular.ttf') });
+    } catch (_e) {
+      // 字体注册失败时退回系统字体，不影响输入。
+    }
+  }
+
+  private playHaptic(): void {
+    refreshHapticSettings();
+    triggerConfiguredHaptic();
+  }
+
+  /** 根据可用面板高度动态计算按键尺寸与间距 */
+  private computeKeyDimensions(areaHeight: number): void {
+    const padBottom = 6;
+    const availableH = areaHeight - padBottom;
+    // 5 行 (工具栏 + 3 字母行 + 底部功能栏) + 4 个行间距 (gapSize)
+    if (availableH < 100) return;
+    const newKeyH = Math.floor(availableH / 5.4);
+    if (newKeyH < 20) return;
+    this.keyHeight = newKeyH;
+    this.gapSize = Math.max(2, Math.floor(newKeyH * 0.1));
+    this.radiusSize = Math.max(3, Math.floor(newKeyH * 0.13));
+    this.bubbleW = newKeyH;
+    this.bubbleH = newKeyH;
+    this.bubbleTwoW = Math.floor(newKeyH * 96 / 52);
+    this.bubbleTwoH = newKeyH;
+    this.bubbleGapSize = Math.max(3, Math.floor(newKeyH * 6 / 52));
+    this.bubbleRadius = Math.floor(newKeyH * 10 / 52);
+  }
+
+  build() {
+    Stack() {
+      Column() {
+        // ========== 顶部: 工具栏 / 输入栏 / 粘贴板预览 共用同一行 ==========
+        if (this.shouldShowClipboardPreviewInline()) {
+          this.buildClipboardPreviewInline()
+        } else if (this.showModeMenu) {
+          this.buildModeMenuLayer()
+        } else if (this.toolbarLayer === ToolbarLayer.ENGLISH) {
+          this.buildEnglishLayer()
+        } else if (this.toolbarLayer === ToolbarLayer.EMOJI) {
+          this.buildEmojiLayer()
+        } else if (this.toolbarLayer === ToolbarLayer.CANDIDATE) {
+          this.buildCandidateLayer()
+        } else if (this.toolbarLayer === ToolbarLayer.CLIPBOARD) {
+          this.buildClipboardLayer()
+        } else if (this.toolbarLayer === ToolbarLayer.SYMBOL) {
+          this.buildSymbolLayer()
+        } else if (this.toolbarLayer === ToolbarLayer.EXPANDED) {
+          this.buildExpandedLayer()
+        } else {
+          this.buildCollapsedLayer()
+        }
+
+      // ========== 主键区 ==========
+      if (this.toolbarLayer === ToolbarLayer.CLIPBOARD) {
+        this.buildClipboardPanel()
+      } else if (this.toolbarLayer === ToolbarLayer.EMOJI) {
+        this.buildEmojiPanel()
+      } else if (this.toolbarLayer === ToolbarLayer.SYMBOL) {
+        this.buildSymbolPanel()
+      } else {
+      Column() {
+        // Row Q
+        Row() {
+          ForEach(ROW_Q, (key: KeyDef) => {
+            Button() {
+              Column() {
+                Text(key.label).fontSize(20).fontColor($r('app.color.color_key_text')).fontWeight(FontWeight.Medium).fontFamily('THFeon')
+                Text(this.getSubDisplay(key)).fontSize(10).fontColor($r('app.color.color_key_text_sub')).margin({ top: 1 }).fontFamily('THFeon')
+              }
+              .justifyContent(FlexAlign.Center).alignItems(HorizontalAlign.Center)
+            }
+            .layoutWeight(key.width).height(this.keyHeight)
+            .backgroundColor($r('app.color.color_bg_card')).borderRadius(this.radiusSize).margin(this.gapSize / 2)
+            .responseRegion({ x: '-5%', y: '-5%', width: '110%', height: '110%' })
+            .onTouch((event: TouchEvent) => {
+              this.handleLetterTouch(key, event);
+            })
+            .onClick(() => {
+              if (this.suppressClick) {
+                this.suppressClick = false;
+                return;
+              }
+              if (this.englishMode) inputEnglishLetter(key.code);
+              else inputLetter(key.code);
+            })
+          })
+        }
+        .width('100%').justifyContent(FlexAlign.Center).padding({ left: this.gapSize, right: this.gapSize })
+
+        // Row A (indented 0.5 unit each side for alignment)
+        Row() {
+          Blank().layoutWeight(0.5)
+          ForEach(ROW_A, (key: KeyDef) => {
+            Button() {
+              Column() {
+                Text(key.label).fontSize(20).fontColor($r('app.color.color_key_text')).fontWeight(FontWeight.Medium).fontFamily('THFeon')
+                Text(this.getSubDisplay(key)).fontSize(10).fontColor($r('app.color.color_key_text_sub')).margin({ top: 1 }).fontFamily('THFeon')
+              }
+              .justifyContent(FlexAlign.Center).alignItems(HorizontalAlign.Center)
+            }
+            .layoutWeight(key.width).height(this.keyHeight)
+            .backgroundColor($r('app.color.color_bg_card')).borderRadius(this.radiusSize).margin(this.gapSize / 2)
+            .responseRegion({ x: '-5%', y: '-5%', width: '110%', height: '110%' })
+            .onTouch((event: TouchEvent) => {
+              this.handleLetterTouch(key, event);
+            })
+            .onClick(() => {
+              if (this.suppressClick) {
+                this.suppressClick = false;
+                return;
+              }
+              if (this.englishMode) inputEnglishLetter(key.code);
+              else inputLetter(key.code);
+            })
+          })
+          Blank().layoutWeight(0.5)
+        }
+        .width('100%').justifyContent(FlexAlign.Center).padding({ left: this.gapSize, right: this.gapSize })
+
+        // Row Z: Shift + letters + Backspace
+        Row() {
+          ForEach(ROW_Z, (key: KeyDef) => {
+            Button() {
+              if (key.isFunc) {
+                Text(key.label).fontSize(18).fontColor($r('app.color.color_key_text_func')).fontFamily('THFeon')
+              } else {
+                Column() {
+                  Text(key.label).fontSize(20).fontColor($r('app.color.color_key_text')).fontWeight(FontWeight.Medium).fontFamily('THFeon')
+                  Text(this.getSubDisplay(key)).fontSize(10).fontColor($r('app.color.color_key_text_sub')).margin({ top: 1 }).fontFamily('THFeon')
+                }
+                .justifyContent(FlexAlign.Center).alignItems(HorizontalAlign.Center)
+              }
+            }
+            .layoutWeight(key.width).height(this.keyHeight)
+            .backgroundColor(key.isFunc ? $r('app.color.color_bg_key_func') : $r('app.color.color_bg_card'))
+            .borderRadius(this.radiusSize).margin(this.gapSize / 2)
+            .responseRegion({ x: '-5%', y: '-5%', width: '110%', height: '110%' })
+            .onTouch((event: TouchEvent) => {
+              if (key.label === '⌫') {
+                this.handleBackspaceTouch(event);
+              } else if (key.isFunc) {
+                if (event.type === TouchType.Down && key.label !== '⇧') {
+                  this.playHaptic();
+                }
+              } else {
+                this.handleLetterTouch(key, event);
+              }
+            })
+            .onClick(() => {
+              if (key.label === '⌫') {
+                if (this.suppressClick) {
+                  this.suppressClick = false;
+                  return;
+                }
+                if (this.englishMode) inputEnglishBackspace();
+                else inputBackspace();
+              } else if (key.label === '⇧') {
+                if (!this.englishMode) inputCommitRaw();
+              } else {
+                if (this.suppressClick) {
+                  this.suppressClick = false;
+                  return;
+                }
+                if (this.englishMode) inputEnglishLetter(key.code);
+                else inputLetter(key.code);
+              }
+            })
+          })
+        }
+        .width('100%').justifyContent(FlexAlign.Center).padding({ left: this.gapSize, right: this.gapSize })
+
+        // Bottom function bar (10-unit grid aligned with letter rows)
+        Row() {
+          Button('?123')
+            .layoutWeight(1.5).height(this.keyHeight).fontSize(12).padding(0)
+            .fontColor($r('app.color.color_key_text_func')).backgroundColor($r('app.color.color_bg_key_bar')).borderRadius(this.radiusSize).margin(this.gapSize / 2)
+            .responseRegion({ x: '-5%', y: '-5%', width: '110%', height: '110%' })
+            .onClick(() => {
+              this.playHaptic();
+              this.toolbarLayer = ToolbarLayer.SYMBOL;
+            })
+
+          Button() {
+            Column() {
+              Text('颜').fontSize(10).fontColor($r('app.color.color_key_text_sub'))
+              Text(this.getCommaDisplay()).fontSize(18).fontColor($r('app.color.color_key_text_func'))
+            }
+            .justifyContent(FlexAlign.Center).alignItems(HorizontalAlign.Center)
+          }
+          .layoutWeight(1).height(this.keyHeight).padding(0)
+          .backgroundColor($r('app.color.color_bg_key_bar')).borderRadius(this.radiusSize).margin(this.gapSize / 2)
+          .responseRegion({ x: '-5%', y: '-5%', width: '110%', height: '110%' })
+          .onTouch((event: TouchEvent) => {
+            this.handlePunctTouch(this.getCommaDisplay(), event, () => {
+              if (this.englishMode) inputEnglishComma();
+              else inputComma();
+            });
+          })
+          .onClick(() => {
+            if (this.suppressClick) {
+              this.suppressClick = false;
+              return;
+            }
+            if (this.englishMode) inputEnglishComma();
+            else inputComma();
+          })
+          .gesture(
+            LongPressGesture({ repeat: false, duration: 400 })
+              .onAction(() => {
+                this.playHaptic();
+                this.toolbarLayer = ToolbarLayer.EMOJI;
+              })
+          )
+
+          Button() {
+            Text(this.englishMode ? '中' : 'En')
+              .fontSize(13).fontColor($r('app.color.color_key_text_func'))
+          }
+          .layoutWeight(1).height(this.keyHeight).padding(0)
+          .backgroundColor($r('app.color.color_bg_key_bar')).borderRadius(this.radiusSize).margin(this.gapSize / 2)
+          .responseRegion({ x: '-5%', y: '-5%', width: '110%', height: '110%' })
+          .onClick(() => {
+            this.playHaptic();
+            this.isArrowRotated = false;
+            if (this.englishMode) {
+              switchToChineseMode();
+              this.toolbarLayer = ToolbarLayer.COLLAPSED;
+            } else {
+              switchToEnglishMode();
+              this.toolbarLayer = ToolbarLayer.ENGLISH;
+            }
+            this.englishMode = isEnglishMode();
+          })
+
+          // Space aligned with cvbn (4 units, offset 3.5-7.5)
+          Button(this.getSpaceDisplay())
+            .layoutWeight(4).height(this.keyHeight).fontSize(13).fontWeight(FontWeight.Medium).padding(0)
+            .fontColor($r('app.color.color_text_primary'))
+            .backgroundColor($r('app.color.color_bg_card')).borderRadius(this.radiusSize).margin(this.gapSize / 2)
+            .responseRegion({ x: '-5%', y: '-5%', width: '110%', height: '110%' })
+            .onTouch((event: TouchEvent) => {
+              if (event.type === TouchType.Down) { this.playHaptic(); }
+            })
+            .onClick(() => {
+              if (this.englishMode) inputEnglishSpace();
+              else inputSpaceOrCommit();
+            })
+
+          Button() {
+            Text(this.getPeriodDisplay()).fontSize(20).fontColor($r('app.color.color_key_text_func'))
+          }
+          .layoutWeight(1).height(this.keyHeight).padding(0)
+          .backgroundColor($r('app.color.color_bg_key_bar')).borderRadius(this.radiusSize).margin(this.gapSize / 2)
+          .responseRegion({ x: '-5%', y: '-5%', width: '110%', height: '110%' })
+          .onTouch((event: TouchEvent) => {
+            this.handlePunctTouch(this.getPeriodDisplay(), event, () => {
+              if (this.englishMode) inputEnglishPeriod();
+              else inputPeriod();
+            });
+          })
+          .onClick(() => {
+            if (this.suppressClick) {
+              this.suppressClick = false;
+              return;
+            }
+            if (this.englishMode) inputEnglishPeriod();
+            else inputPeriod();
+          })
+
+          Button('⏎')
+            .layoutWeight(1.5).height(this.keyHeight).fontSize(18).padding(0)
+            .fontColor($r('app.color.color_text_on_accent')).backgroundColor($r('app.color.color_accent')).borderRadius(this.radiusSize).margin(this.gapSize / 2)
+            .responseRegion({ x: '-5%', y: '-5%', width: '110%', height: '110%' })
+            .onTouch((event: TouchEvent) => {
+              if (event.type === TouchType.Down) { this.playHaptic(); }
+            })
+            .onClick(() => {
+              if (this.englishMode) inputEnglishReturn();
+              else inputReturn();
+            })
+        }
+        .width('100%').justifyContent(FlexAlign.Center).padding({ left: this.gapSize, right: this.gapSize })
+      }
+      .width('100%')
+      .padding({ left: 2, right: 2, bottom: 6 })
+      }
+    }
+      .width('100%').height('100%')
+      .justifyContent(FlexAlign.End)
+      .backgroundColor($r('app.color.color_bg_keyboard'))
+
+      // ========== 按键气泡浮层 ==========
+      if (this.bubbleVisible) {
+        if (this.bubbleTwoChar) {
+          // 双字模式 (Phase C): 副键在左，主键在右
+          Row() {
+            Text(this.bubbleSub)
+              .fontSize(24).fontWeight(FontWeight.Bold)
+              .fontFamily('THFeon')
+              .fontColor(this.bubbleHighlightPrimary ?
+                $r('app.color.color_key_text') : $r('app.color.color_text_on_accent'))
+              .width(this.bubbleTwoW / 2).height(this.bubbleTwoH)
+              .backgroundColor(this.bubbleHighlightPrimary ?
+                Color.Transparent : $r('app.color.color_accent'))
+              .borderRadius({ topLeft: this.bubbleRadius, bottomLeft: this.bubbleRadius })
+              .textAlign(TextAlign.Center)
+
+            Text(this.bubblePrimary)
+              .fontSize(24).fontWeight(FontWeight.Bold)
+              .fontFamily('THFeon')
+              .fontColor(this.bubbleHighlightPrimary ?
+                $r('app.color.color_text_on_accent') : $r('app.color.color_key_text'))
+              .width(this.bubbleTwoW / 2).height(this.bubbleTwoH)
+              .backgroundColor(this.bubbleHighlightPrimary ?
+                $r('app.color.color_accent') : Color.Transparent)
+              .borderRadius({ topRight: this.bubbleRadius, bottomRight: this.bubbleRadius })
+              .textAlign(TextAlign.Center)
+          }
+          .width(this.bubbleTwoW).height(this.bubbleTwoH)
+          .borderRadius(this.bubbleRadius)
+          .backgroundColor($r('app.color.color_bg_card'))
+          .shadow({ radius: 12, color: '#40000000', offsetX: 0, offsetY: 3 })
+          .position({ x: this.bubbleCenterX - this.bubbleTwoW / 2, y: this.bubbleTop })
+        } else {
+          // 单字模式 (Phase A/B)
+          Text(this.bubbleShowSub && this.bubbleSub.length > 0 ?
+            this.bubbleSub : this.bubblePrimary)
+            .fontSize(28).fontWeight(FontWeight.Bold)
+            .fontFamily('THFeon')
+            .fontColor($r('app.color.color_key_text'))
+            .width(this.bubbleW).height(this.bubbleH)
+            .textAlign(TextAlign.Center)
+            .borderRadius(this.bubbleRadius)
+            .backgroundColor($r('app.color.color_bg_card'))
+            .shadow({ radius: 12, color: '#40000000', offsetX: 0, offsetY: 3 })
+            .position({ x: this.bubbleCenterX - this.bubbleW / 2, y: this.bubbleTop })
+        }
+      }
+    }
+    .width('100%').height('100%')
+    .onAreaChange((_oldArea: Area, newArea: Area) => {
+      this.stackGlobalX = newArea.globalPosition.x as number;
+      this.stackGlobalY = newArea.globalPosition.y as number;
+      if (newArea.height) {
+        this.computeKeyDimensions(newArea.height as number);
+      }
+    })
+  }
+
+  // ========== 工具栏层: 收起状态 — < + ↓ ==========
+  @Builder
+  buildCollapsedLayer() {
+    Row() {
+      Button() {
+        Text('<')
+          .fontSize(22).fontWeight(FontWeight.Medium)
+          .fontColor($r('app.color.color_text_secondary'))
+      }
+      .width(this.keyHeight).height(this.keyHeight).padding(0)
+      .backgroundColor(Color.Transparent)
+      .onClick(() => {
+        this.getUIContext().animateTo({ duration: 250, curve: Curve.EaseOut }, () => {
+          this.isArrowRotated = true;
+          this.toolbarLayer = ToolbarLayer.EXPANDED;
+        });
+      })
+      .gesture(
+        LongPressGesture({ repeat: false, duration: 500 })
+          .onAction(() => {
+            this.playHaptic();
+            this.showModeMenu = true;
+          })
+      )
+
+      Blank()
+
+      Button('↓')
+        .width(44).height(36).fontSize(18).padding(0)
+        .fontColor($r('app.color.color_text_secondary')).backgroundColor(Color.Transparent)
+        .onClick(() => { hideKeyboard(); })
+    }
+    .width('100%').height(this.keyHeight).padding({ left: 6, right: 6 })
+    .backgroundColor($r('app.color.color_bg_toolbar'))
+    .alignItems(VerticalAlign.Center)
+  }
+
+  // ========== 工具栏层: 展开状态 — > + 撤 重 介 粘 颜 + ↓ ==========
+  @Builder
+  buildExpandedLayer() {
+    Row() {
+      Button() {
+        Text('<')
+          .fontSize(22).fontWeight(FontWeight.Medium)
+          .fontColor($r('app.color.color_text_secondary'))
+          .rotate({ angle: this.isArrowRotated ? 180 : 0, centerX: '50%', centerY: '50%' })
+      }
+      .width(this.keyHeight).height(this.keyHeight)
+      .backgroundColor(Color.Transparent)
+      .onClick(() => {
+        this.getUIContext().animateTo({ duration: 250, curve: Curve.EaseOut }, () => {
+          this.isArrowRotated = false;
+          this.toolbarLayer = ToolbarLayer.COLLAPSED;
+        });
+      })
+      .gesture(
+        LongPressGesture({ repeat: false, duration: 500 })
+          .onAction(() => {
+            this.playHaptic();
+            this.showModeMenu = true;
+          })
+      )
+      .padding(0)
+
+      Row() {
+        Button('撤').fontSize(15).fontColor($r('app.color.color_text_secondary'))
+          .layoutWeight(1).height(36).backgroundColor(Color.Transparent)
+          .borderRadius(4).padding(0)
+          .onClick(() => { this.playHaptic(); })
+
+        Button('重').fontSize(15).fontColor($r('app.color.color_text_secondary'))
+          .layoutWeight(1).height(36).backgroundColor(Color.Transparent)
+          .borderRadius(4).padding(0)
+          .onClick(() => { this.playHaptic(); })
+
+        Button('介').fontSize(15).fontColor($r('app.color.color_text_secondary'))
+          .layoutWeight(1).height(36).backgroundColor(Color.Transparent)
+          .borderRadius(4).padding(0)
+          .onClick(() => { this.playHaptic(); })
+
+        Button('粘').fontSize(15).fontColor($r('app.color.color_text_secondary'))
+          .layoutWeight(1).height(36).backgroundColor(Color.Transparent)
+          .borderRadius(4).padding(0)
+          .onClick(() => {
+            this.playHaptic();
+            this.getUIContext().animateTo({ duration: 200 }, () => {
+              this.toolbarLayer = ToolbarLayer.CLIPBOARD;
+            });
+          })
+
+        Button('余').fontSize(15).fontColor($r('app.color.color_text_secondary'))
+          .layoutWeight(1).height(36).backgroundColor(Color.Transparent)
+          .borderRadius(4).padding(0)
+          .onClick(() => {
+            this.playHaptic();
+            this.showModeMenu = true;
+          })
+      }
+      .layoutWeight(1).height('100%')
+      .animation({ duration: 250, curve: Curve.EaseOut })
+      .transition({
+        type: TransitionType.Insert,
+        translate: { x: -60 },
+        opacity: 0
+      })
+
+      Button('↓')
+        .width(44).height(36).fontSize(18).padding(0)
+        .fontColor($r('app.color.color_text_secondary')).backgroundColor(Color.Transparent)
+        .onClick(() => {
+          this.getUIContext().animateTo({ duration: 250, curve: Curve.EaseOut }, () => {
+            this.isArrowRotated = false;
+            this.toolbarLayer = ToolbarLayer.COLLAPSED;
+          });
+          hideKeyboard();
+        })
+    }
+    .width('100%').height(this.keyHeight).padding({ left: 6, right: 6 })
+    .backgroundColor($r('app.color.color_bg_toolbar'))
+    .alignItems(VerticalAlign.Center)
+  }
+
+  // ========== 工具栏层: 中文输入候选 — 编码 + 候选字 + ↓ ==========
+  @Builder
+  buildCandidateLayer() {
+    Row() {
+      if (this.codeBuffer.length > 0) {
+        Text(this.codeBuffer)
+          .fontSize(16).fontColor($r('app.color.color_accent')).fontWeight(FontWeight.Medium)
+          .decoration({ type: TextDecorationType.Underline, color: $r('app.color.color_accent') })
+          .width(90).padding({ left: 6, right: 2 })
+        Text('│')
+          .fontSize(14).fontColor($r('app.color.color_separator')).padding({ right: 4 })
+      } else {
+        Text('  ').width(90).padding({ left: 6, right: 2 })
+      }
+
+      Scroll() {
+        Row() {
+          ForEach(this.candidates, (ch: string, idx: number) => {
+            Text(this.getCandidateSelectLabel(idx))
+              .fontSize(11).fontColor($r('app.color.color_text_light')).margin({ right: 1 })
+            Text(ch)
+              .fontSize(20).fontColor($r('app.color.color_candidate_text'))
+              .fontFamily('THFeon')
+              .padding({ left: 4, right: 10, top: 3, bottom: 3 })
+              .onTouch((event: TouchEvent) => {
+                if (event.type === TouchType.Down) { this.playHaptic(); }
+              })
+              .onClick(() => { inputSelectCandidate(ch); })
+          }, (ch: string, idx: number) => `${ch}_${idx}`)
+        }
+      }
+      .scrollable(ScrollDirection.Horizontal)
+      .layoutWeight(1)
+      .scrollBar(BarState.Off)
+
+      Button('↓')
+        .width(44).height(36).fontSize(18).padding(0)
+        .fontColor($r('app.color.color_text_secondary')).backgroundColor(Color.Transparent)
+        .onClick(() => { hideKeyboard(); })
+    }
+    .width('100%').height(this.keyHeight).padding({ left: 6, right: 6 })
+    .backgroundColor($r('app.color.color_bg_candidate'))
+    .alignItems(VerticalAlign.Center)
+  }
+
+  // ========== 工具栏层: 粘贴板 — ← + 清空 + ↓ ==========
+  @Builder
+  buildClipboardLayer() {
+    Row() {
+      Button('←')
+        .width(40).height(36).fontSize(20).padding(0)
+        .fontColor($r('app.color.color_text_secondary')).backgroundColor(Color.Transparent)
+        .onClick(() => {
+          this.getUIContext().animateTo({ duration: 200 }, () => {
+            this.toolbarLayer = ToolbarLayer.COLLAPSED;
+          });
+        })
+
+      Button('清空')
+        .layoutWeight(1).height(32).fontSize(13)
+        .fontColor($r('app.color.color_text_secondary')).backgroundColor(Color.Transparent)
+        .borderRadius(5)
+        .onClick(() => {
+          this.playHaptic();
+          clearClipboardHistory();
+        })
+
+      Button('↓')
+        .width(40).height(36).fontSize(18).padding(0)
+        .fontColor($r('app.color.color_text_secondary')).backgroundColor(Color.Transparent)
+        .onClick(() => { hideKeyboard(); })
+    }
+    .width('100%').height(this.keyHeight).padding({ left: 6, right: 6 })
+    .backgroundColor($r('app.color.color_bg_toolbar'))
+    .alignItems(VerticalAlign.Center)
+  }
+
+  // ========== 输入框默认收起位置: 粘贴板新内容预览 (顶替工具栏那一行) ==========
+  // 行内布局: [📋 预览文字(点击上屏缓存)] [PasteButton(读取并上屏系统当前最新内容)] [×(关闭)]
+  // 三个入口都走 dismissClipboardPreview，一次性：取消或上屏后本行立即消失，下一条新复制才再次出现
+  @Builder
+  buildClipboardPreviewInline() {
+    Row() {
+      Text('📋  ' + this.getClipboardPreviewText())
+        .layoutWeight(1)
+        .fontSize(15)
+        .fontColor($r('app.color.color_text_secondary'))
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .padding({ left: 12, right: 4 })
+        .height('100%')
+        .onClick(() => { this.clickClipboardPreview(); })
+
+      // 鸿蒙多端粘贴板共享：系统当前最新内容（可能与本地缓存不同步）只能由用户主动点击
+      // PasteButton 走 10s 临时授权才能读出。安全控件不支持 margin，间距用外层 Row 留 padding
+      PasteButton({ icon: PasteIconStyle.LINES })
+        .height(28)
+        .width(32)
+        .fontSize(16)
+        .fontColor($r('app.color.color_text_on_accent'))
+        .backgroundColor($r('app.color.color_accent'))
+        .borderRadius(14)
+        .padding(0)
+        .onClick((event: ClickEvent, result: PasteButtonOnClickResult) => {
+          this.handlePreviewPasteButtonResult(result);
+        })
+
+      Text('×')
+        .fontSize(22)
+        .fontColor($r('app.color.color_text_tertiary'))
+        .width(40)
+        .height('100%')
+        .textAlign(TextAlign.Center)
+        .onClick(() => {
+          this.playHaptic();
+          this.dismissClipboardPreview();
+        })
+    }
+    .width('100%').height(this.keyHeight)
+    .backgroundColor($r('app.color.color_bg_toolbar'))
+    .alignItems(VerticalAlign.Center)
+  }
+
+  // ========== 工具栏层: 符号面板 — 分类标签 + ↓ ==========
+  @Builder
+  buildSymbolLayer() {
+    Row() {
+      Button('←')
+        .width(48).height(36).fontSize(20).padding(0)
+        .fontColor($r('app.color.color_text_secondary')).backgroundColor(Color.Transparent)
+        .onClick(() => {
+          this.getUIContext().animateTo({ duration: 200 }, () => {
+            this.toolbarLayer = ToolbarLayer.COLLAPSED;
+          });
+        })
+
+      Scroll() {
+        Row() {
+          ForEach(SYMBOL_CATEGORY_NAMES, (categoryName: string, idx: number) => {
+            Button(categoryName)
+              .height(32)
+              .fontSize(13)
+              .padding({ left: 10, right: 10 })
+              .fontColor(this.symbolCategoryIndex === idx ?
+                $r('app.color.color_text_on_accent') : $r('app.color.color_text_secondary'))
+              .backgroundColor(this.symbolCategoryIndex === idx ? $r('app.color.color_accent') : Color.Transparent)
+              .borderRadius(5)
+              .margin({ right: 2 })
+              .onClick(() => {
+                this.symbolCategoryIndex = idx;
+                this.playHaptic();
+              })
+          }, (categoryName: string) => categoryName)
+        }
+      }
+      .scrollable(ScrollDirection.Horizontal)
+      .layoutWeight(1)
+      .scrollBar(BarState.Off)
+
+      Button('↓')
+        .width(44).height(36).fontSize(18).padding(0)
+        .fontColor($r('app.color.color_text_secondary')).backgroundColor(Color.Transparent)
+        .onClick(() => { hideKeyboard(); })
+    }
+    .width('100%').height(this.keyHeight).padding({ left: 6, right: 6 })
+    .backgroundColor($r('app.color.color_bg_toolbar'))
+    .alignItems(VerticalAlign.Center)
+  }
+
+  // ========== 工具栏层: 英文模式 — EN + English + ↓ ==========
+  @Builder
+  buildEnglishLayer() {
+    Row() {
+      Text('EN')
+        .fontSize(11).fontColor($r('app.color.color_text_on_accent'))
+        .backgroundColor($r('app.color.color_accent')).borderRadius(3)
+        .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+
+      Text('English')
+        .fontSize(15).fontColor($r('app.color.color_text_tertiary'))
+        .padding({ left: 6 })
+
+      Blank()
+
+      Button('↓')
+        .width(44).height(36).fontSize(18).padding(0)
+        .fontColor($r('app.color.color_text_secondary')).backgroundColor(Color.Transparent)
+        .onClick(() => { hideKeyboard(); })
+    }
+    .width('100%').height(this.keyHeight).padding({ left: 6, right: 6 })
+    .backgroundColor($r('app.color.color_bg_toolbar'))
+    .alignItems(VerticalAlign.Center)
+  }
+
+  // ========== 工具栏层: 模式切换菜单 — ← + 虎单/虎词/拼音 + ↓ ==========
+  @Builder
+  buildModeMenuLayer() {
+    Row() {
+      Button('←')
+        .width(48).height('100%').fontSize(20).padding(0)
+        .fontColor($r('app.color.color_text_secondary')).backgroundColor(Color.Transparent)
+        .onClick(() => { this.showModeMenu = false; })
+
+      Button('虎单')
+        .fontSize(13)
+        .fontColor(this.currentMode === 'tiger' ? $r('app.color.color_text_on_accent') : $r('app.color.color_text_secondary'))
+        .backgroundColor(this.currentMode === 'tiger' ? $r('app.color.color_accent') : Color.Transparent)
+        .borderRadius(6).height(36).layoutWeight(1)
+        .onClick(() => { useTigerTable(); this.currentMode = 'tiger'; inputClear(); this.showModeMenu = false; })
+
+      Button('虎词')
+        .fontSize(13)
+        .fontColor(this.currentMode === 'tigress' ? $r('app.color.color_text_on_accent') : $r('app.color.color_text_secondary'))
+        .backgroundColor(this.currentMode === 'tigress' ? $r('app.color.color_accent') : Color.Transparent)
+        .borderRadius(6).height(36).layoutWeight(1)
+        .onClick(() => { useTigressTable(); this.currentMode = 'tigress'; inputClear(); this.showModeMenu = false; })
+
+      Button('拼音')
+        .fontSize(13)
+        .fontColor(this.currentMode === 'pinyin' ? $r('app.color.color_text_on_accent') : $r('app.color.color_text_secondary'))
+        .backgroundColor(this.currentMode === 'pinyin' ? $r('app.color.color_accent') : Color.Transparent)
+        .borderRadius(6).height(36).layoutWeight(1)
+        .onClick(() => { usePinyinTable(); this.currentMode = 'pinyin'; inputClear(); this.showModeMenu = false; })
+
+      Button('↓')
+        .width(44).height(36).fontSize(18).padding(0)
+        .fontColor($r('app.color.color_text_secondary')).backgroundColor(Color.Transparent)
+        .onClick(() => { hideKeyboard(); })
+    }
+    .width('100%').height(this.keyHeight).padding({ left: 6, right: 6 })
+    .backgroundColor($r('app.color.color_bg_toolbar'))
+    .alignItems(VerticalAlign.Center)
+  }
+
+  // ========== 键盘面板: 粘贴板历史列表 ==========
+  @Builder
+  buildClipboardPanel() {
+    Column() {
+      if (this.clipboardItems.length === 0) {
+        Column({ space: 16 }) {
+          Text('暂无粘贴记录')
+            .fontSize(14).fontColor($r('app.color.color_text_tertiary'))
+          Text('通过下方"读取最新"按钮获取系统剪贴板内容')
+            .fontSize(12).fontColor($r('app.color.color_text_tertiary'))
+            .padding({ left: 24, right: 24 })
+            .textAlign(TextAlign.Center)
+          // PasteButton 是应用内置 IME 唯一合规的"读剪贴板"入口：
+          // READ_PASTEBOARD 是 system_basic 受限权限，AGC 申请且仅系统级输入法可用，应用内置 IME 装不上
+          // 安全控件不支持 margin，间距交给外层 Column 的 space 参数
+          PasteButton({ icon: PasteIconStyle.LINES, text: PasteDescription.PASTE })
+            .height(40)
+            .fontSize(14)
+            .fontColor($r('app.color.color_text_on_accent'))
+            .backgroundColor($r('app.color.color_accent'))
+            .borderRadius(20)
+            .padding({ left: 20, right: 20 })
+            .onClick((event: ClickEvent, result: PasteButtonOnClickResult) => {
+              this.handlePasteButtonResult(result);
+            })
+        }
+        .width('100%').layoutWeight(1)
+        .justifyContent(FlexAlign.Center).alignItems(HorizontalAlign.Center)
+      } else {
+        List() {
+          ForEach(this.clipboardItems, (text: string, idx: number) => {
+            ListItem() {
+              Row() {
+                Text(this.previewText(text))
+                  .fontSize(15)
+                  .fontColor($r('app.color.color_key_text'))
+                  .fontFamily('THFeon')
+                  .maxLines(2)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .lineHeight(20)
+                  .layoutWeight(1)
+                  .padding({ right: 8 })
+
+                Button('×')
+                  .width(28).height(28).padding(0)
+                  .fontSize(18).fontColor($r('app.color.color_text_tertiary'))
+                  .backgroundColor(Color.Transparent)
+                  .onClick(() => {
+                    removeClipboardItem(text);
+                    this.playHaptic();
+                  })
+              }
+              .width('100%')
+              .padding({ left: 14, right: 10, top: 10, bottom: 10 })
+              .alignItems(VerticalAlign.Top)
+              .backgroundColor($r('app.color.color_bg_card'))
+              .borderRadius(this.radiusSize)
+              .margin({ left: 6, right: 6, top: 3, bottom: 3 })
+              .onClick(() => {
+                inputDirectText(text);
+                this.playHaptic();
+                this.getUIContext().animateTo({ duration: 200 }, () => {
+                  this.toolbarLayer = this.englishMode ? ToolbarLayer.ENGLISH : ToolbarLayer.COLLAPSED;
+                });
+              })
+            }
+          }, (text: string, idx: number) => `${idx}_${text.length}_${text.substring(0, 16)}`)
+        }
+        .width('100%').layoutWeight(1)
+        .listDirection(Axis.Vertical)
+        .scrollBar(BarState.Off)
+        .edgeEffect(EdgeEffect.None)
+        .padding({ top: 4, bottom: 4 })
+      }
+    }
+    .width('100%').layoutWeight(1)
+    .padding({ left: 2, right: 2, bottom: 6 })
+  }
+
+  /** 取粘贴记录的预览文本（去除换行便于两行省略号显示） */
+  private previewText(text: string): string {
+    return text.replace(/\r\n|\r|\n/g, ' ');
+  }
+
+  // ========== 键盘面板: 符号选择 ==========
+  @Builder
+  buildSymbolPanel() {
+    Column() {
+      Grid() {
+        ForEach(this.getCurrentSymbolItems(), (item: string, idx: number) => {
+          GridItem() {
+            Button() {
+              Text(item)
+                .fontSize(this.getSymbolFontSize(item))
+                .fontFamily('THFeon')
+                .fontColor($r('app.color.color_key_text'))
+                .textAlign(TextAlign.Center)
+                .maxLines(1)
+            }
+              .width('100%').height(this.keyHeight * 0.82)
+              .backgroundColor($r('app.color.color_bg_card'))
+              .borderRadius(this.radiusSize)
+              .padding(0)
+              .onClick(() => {
+                inputDirectText(item);
+                this.playHaptic();
+              })
+          }
+        }, (item: string, idx: number) => `${item}_${idx}`)
+      }
+      .columnsTemplate('1fr 1fr 1fr 1fr 1fr 1fr')
+      .rowsGap(this.gapSize)
+      .columnsGap(this.gapSize)
+      .width('100%')
+      .layoutWeight(1)
+      .padding({ left: 6, right: 6, top: this.gapSize })
+
+      Row() {
+        Button('ABC')
+          .layoutWeight(1.5).height(this.keyHeight).fontSize(13).padding(0)
+          .fontColor($r('app.color.color_key_text_func'))
+          .backgroundColor($r('app.color.color_bg_key_bar'))
+          .borderRadius(this.radiusSize)
+          .margin(this.gapSize / 2)
+          .onClick(() => {
+            this.toolbarLayer = this.englishMode ? ToolbarLayer.ENGLISH : ToolbarLayer.COLLAPSED;
+            this.playHaptic();
+          })
+        Button('空格')
+          .layoutWeight(4).height(this.keyHeight).fontSize(13).padding(0)
+          .fontColor($r('app.color.color_text_primary'))
+          .backgroundColor($r('app.color.color_bg_card'))
+          .borderRadius(this.radiusSize)
+          .margin(this.gapSize / 2)
+          .onClick(() => {
+            if (this.englishMode) inputEnglishSpace();
+            else inputSpaceOrCommit();
+            this.playHaptic();
+          })
+        Button('⌫')
+          .layoutWeight(1.5).height(this.keyHeight).fontSize(18).padding(0)
+          .fontColor($r('app.color.color_key_text_func'))
+          .backgroundColor($r('app.color.color_bg_key_func'))
+          .borderRadius(this.radiusSize)
+          .margin(this.gapSize / 2)
+          .onClick(() => {
+            if (this.englishMode) inputEnglishBackspace();
+            else inputBackspace();
+            this.playHaptic();
+          })
+        Button('⏎')
+          .layoutWeight(1.5).height(this.keyHeight).fontSize(18).padding(0)
+          .fontColor($r('app.color.color_text_on_accent'))
+          .backgroundColor($r('app.color.color_accent'))
+          .borderRadius(this.radiusSize)
+          .margin(this.gapSize / 2)
+          .onClick(() => {
+            if (this.englishMode) inputEnglishReturn();
+            else inputReturn();
+            this.playHaptic();
+          })
+      }
+      .width('100%')
+      .padding({ left: 6, right: 6, top: this.gapSize })
+    }
+    .width('100%')
+    .padding({ left: 2, right: 2, bottom: 6 })
+  }
+
+  // ========== 工具栏层: 颜文字 — ← + 标题 + ↓ ==========
+  @Builder
+  buildEmojiLayer() {
+    Row() {
+      Button('←')
+        .width(48).height(36).fontSize(20).padding(0)
+        .fontColor($r('app.color.color_text_secondary')).backgroundColor(Color.Transparent)
+        .onClick(() => {
+          this.getUIContext().animateTo({ duration: 200 }, () => {
+            this.toolbarLayer = ToolbarLayer.COLLAPSED;
+          });
+        })
+
+      Text('颜文字')
+        .fontSize(15).fontColor($r('app.color.color_text_secondary'))
+        .layoutWeight(1).textAlign(TextAlign.Center)
+
+      Button('↓')
+        .width(44).height(36).fontSize(18).padding(0)
+        .fontColor($r('app.color.color_text_secondary')).backgroundColor(Color.Transparent)
+        .onClick(() => { hideKeyboard(); })
+    }
+    .width('100%').height(this.keyHeight).padding({ left: 6, right: 6 })
+    .backgroundColor($r('app.color.color_bg_toolbar'))
+    .alignItems(VerticalAlign.Center)
+  }
+
+  // ========== 键盘面板: 颜文字选择 ==========
+  @Builder
+  buildEmojiPanel() {
+    Column() {
+      Grid() {
+        ForEach(KAOMOJI_LIST, (item: string) => {
+          GridItem() {
+            Button() {
+              Text(item)
+                .fontSize(this.getKaomojiFontSize(item))
+                .fontColor($r('app.color.color_key_text'))
+                .fontFamily('TigerEmoji')
+                .textAlign(TextAlign.Center)
+                .maxLines(1)
+            }
+              .width('100%').height(44)
+              .backgroundColor($r('app.color.color_bg_card'))
+              .borderRadius(6)
+              .padding(0)
+              .onClick(() => {
+                inputDirectText(item);
+                this.playHaptic();
+              })
+          }
+        }, (item: string) => item)
+      }
+      .columnsTemplate('1fr 1fr 1fr 1fr')
+      .rowsGap(this.gapSize).columnsGap(this.gapSize)
+      .width('100%').layoutWeight(1)
+      .padding({ left: 6, right: 6 })
+    }
+    .width('100%')
+    .padding({ left: 2, right: 2, bottom: 6 })
+  }
+
+  // ========== 气泡位置计算 ==========
+  private calculateBubblePosition(event: TouchEvent): void {
+    const area = event.target.area;
+    const keyCenterGlobalX = (area.globalPosition.x as number) + (area.width as number) / 2;
+    const keyTopGlobalY = area.globalPosition.y as number;
+    this.bubbleCenterX = keyCenterGlobalX - this.stackGlobalX;
+    const bubbleHeight = this.bubbleTwoChar ? this.bubbleTwoH : this.bubbleH;
+    let top = keyTopGlobalY - this.stackGlobalY - bubbleHeight - this.bubbleGapSize;
+    if (top < 2) {
+      top = 2;
+    }
+    this.bubbleTop = top;
+  }
+
+  // ========== 长按定时器 ==========
+  private startLongPressTimer(): void {
+    this.clearLongPressTimer();
+    if (this.bubbleSub.length === 0) {
+      return;
+    }
+    this.longPressTimerId = setTimeout(() => {
+      if (this.bubbleVisible && this.bubbleSub.length > 0) {
+        this.bubbleTwoChar = true;
+        this.bubbleHighlightPrimary = false;
+        this.suppressClick = true;
+        this.bubbleTop = this.bubbleTop - (this.bubbleTwoH - this.bubbleH);
+      }
+    }, LONG_PRESS_MS);
+  }
+
+  private clearLongPressTimer(): void {
+    if (this.longPressTimerId !== -1) {
+      clearTimeout(this.longPressTimerId);
+      this.longPressTimerId = -1;
+    }
+  }
+
+  // ========== 气泡显隐 ==========
+  private hideBubble(): void {
+    this.bubbleVisible = false;
+    this.bubbleShowSub = false;
+    this.bubbleTwoChar = false;
+    this.bubbleHighlightPrimary = false;
+  }
+
+  // ========== 字符上屏 ==========
+  private dispatchPrimary(key: KeyDef): void {
+    if (this.englishMode) {
+      inputEnglishLetter(key.code);
+    } else {
+      inputLetter(key.code);
+    }
+  }
+
+  private dispatchSub(key: KeyDef): void {
+    resolveAndInputSubSymbol(key.label, key.sub);
+  }
+
+  /** 返回当前模式下的副键显示文本（读取 @State，ArkTS 可追踪依赖） */
+  private getSubDisplay(key: KeyDef): string {
+    if (this.englishMode) {
+      if (key.label === 'm') return '/';
+      if (key.label === 'z') return "'";
+      if (key.label === 'c') return '"';
+      return key.sub;
+    }
+    // 中文模式
+    if (key.label === 'z') return this.singleQuoteOpen ? '’' : '‘';
+    if (key.label === 'c') return this.doubleQuoteOpen ? '”' : '“';
+    if (key.label === 'k') return '（';
+    if (key.label === 'l') return '）';
+    if (key.label === 'x') return '：';
+    if (key.label === 'v') return '？';
+    if (key.label === 'b') return '！';
+    if (key.label === 'm') return '、';
+    return key.sub;
+  }
+
+  private getCommaDisplay(): string {
+    return this.englishMode ? ',' : '，';
+  }
+
+  private getPeriodDisplay(): string {
+    return this.englishMode ? '.' : '。';
+  }
+
+  private getSpaceDisplay(): string {
+    return this.englishMode ? ENGLISH_SPACE_LABEL : CHINESE_SPACE_LABEL;
+  }
+
+  private getSymbolFontSize(item: string): number {
+    if (item.length > 1) {
+      return 16;
+    }
+    return 22;
+  }
+
+  private getCurrentSymbolItems(): string[] {
+    if (this.symbolCategoryIndex < 0 || this.symbolCategoryIndex >= SYMBOL_CATEGORIES.length) {
+      return SYMBOL_CATEGORIES[0].symbols;
+    }
+    return SYMBOL_CATEGORIES[this.symbolCategoryIndex].symbols;
+  }
+
+  private getKaomojiFontSize(item: string): number {
+    if (item.length > 14) return 9;
+    if (item.length > 10) return 10;
+    if (item.length > 6) return 12;
+    return 14;
+  }
+
+  private getCandidateSelectLabel(idx: number): string {
+    if (idx === 1) return ';';
+    if (idx === 2) return "'";
+    return (idx + 1).toString();
+  }
+
+  // ========== 字母键触摸处理 (Phase A/B/C) ==========
+  private handleLetterTouch(key: KeyDef, event: TouchEvent): void {
+    const keyTag = key.label + '_' + key.sub;
+
+    if (event.type === TouchType.Down) {
+      if (this.activeKeyTag !== '') {
+        return;
+      }
+      this.playHaptic();
+      this.activeKeyTag = keyTag;
+      this.suppressClick = false;
+
+      // 设置气泡内容
+      this.bubblePrimary = key.label;
+      this.bubbleSub = this.getSubDisplay(key);
+      this.bubbleShowSub = false;
+      this.bubbleTwoChar = false;
+      this.bubbleHighlightPrimary = false;
+
+      // 记录触摸起始位置
+      const touch = event.touches[0];
+      this.fingerStartY = touch.y;
+      this.fingerStartX = touch.x;
+
+      // 定位气泡
+      if (event.target.area && event.target.area.globalPosition) {
+        this.calculateBubblePosition(event);
+      }
+      this.bubbleVisible = true;
+      this.startLongPressTimer();
+
+    } else if (event.type === TouchType.Move) {
+      if (this.activeKeyTag !== keyTag || !this.bubbleVisible) {
+        return;
+      }
+      const touch = event.touches[0];
+      const dy = touch.y - this.fingerStartY;
+
+      if (this.bubbleTwoChar) {
+        // Phase C: 左右滑动切换高亮（副键在左，主键在右）
+        const dx = touch.x - this.fingerStartX;
+        if (dx > 10) {
+          this.bubbleHighlightPrimary = true;
+        } else if (dx < -10) {
+          this.bubbleHighlightPrimary = false;
+        }
+      } else if (this.bubbleSub.length > 0) {
+        // Phase A/B: 下滑显示副键
+        if (dy > SWIPE_THRESHOLD) {
+          this.bubbleShowSub = true;
+          this.suppressClick = true;
+        } else if (dy < -SWIPE_THRESHOLD) {
+          this.bubbleShowSub = false;
+          this.suppressClick = false;
+        }
+      }
+
+    } else if (event.type === TouchType.Up) {
+      if (this.activeKeyTag !== keyTag) {
+        return;
+      }
+      this.clearLongPressTimer();
+
+      if (this.suppressClick && this.bubbleVisible) {
+        if (this.bubbleTwoChar) {
+          if (this.bubbleHighlightPrimary) {
+            this.dispatchPrimary(key);
+          } else {
+            this.dispatchSub(key);
+          }
+        } else if (this.bubbleShowSub) {
+          this.dispatchSub(key);
+        }
+      } else {
+        this.dispatchPrimary(key);
+        this.suppressClick = true;
+      }
+
+      this.hideBubble();
+      this.activeKeyTag = '';
+
+    } else if (event.type === TouchType.Cancel) {
+      if (this.activeKeyTag === keyTag) {
+        this.clearLongPressTimer();
+        if (!this.suppressClick) {
+          this.dispatchPrimary(key);
+          this.suppressClick = true;
+        }
+        this.hideBubble();
+        this.activeKeyTag = '';
+      }
+    }
+  }
+
+  // ========== 标点键触摸处理 (仅 Phase A) ==========
+  private handlePunctTouch(char: string, event: TouchEvent, onCommit: () => void): void {
+    const keyTag = 'punct_' + char;
+
+    if (event.type === TouchType.Down) {
+      if (this.activeKeyTag !== '') {
+        return;
+      }
+      this.playHaptic();
+      this.activeKeyTag = keyTag;
+      this.suppressClick = false;
+
+      this.bubblePrimary = char;
+      this.bubbleSub = '';
+      this.bubbleShowSub = false;
+      this.bubbleTwoChar = false;
+      this.bubbleHighlightPrimary = false;
+
+      if (event.target.area && event.target.area.globalPosition) {
+        this.calculateBubblePosition(event);
+      }
+      this.bubbleVisible = true;
+
+    } else if (event.type === TouchType.Move) {
+      // 标点无副键，不处理移动
+
+    } else if (event.type === TouchType.Up) {
+      if (this.activeKeyTag !== keyTag) {
+        return;
+      }
+      if (!this.suppressClick) {
+        onCommit();
+        this.suppressClick = true;
+      }
+      this.hideBubble();
+      this.activeKeyTag = '';
+
+    } else if (event.type === TouchType.Cancel) {
+      if (this.activeKeyTag === keyTag) {
+        if (!this.suppressClick) {
+          onCommit();
+          this.suppressClick = true;
+        }
+        this.hideBubble();
+        this.activeKeyTag = '';
+      }
+    }
+  }
+
+  // ========== 撤消键长按/滑动处理 ==========
+  private handleBackspaceTouch(event: TouchEvent): void {
+    const BS_TAG = 'key_backspace';
+    const BS_LONG_PRESS_MS = 1000;
+    const BS_SWIPE_THRESHOLD = 18;
+
+    if (event.type === TouchType.Down) {
+      if (this.activeKeyTag !== '') {
+        return;
+      }
+      this.playHaptic();
+      this.activeKeyTag = BS_TAG;
+      this.suppressClick = false;
+      this.backspaceSwiped = false;
+      this.rapidDeleteActive = false;
+      const touch = event.touches[0];
+      this.backspaceStartY = touch.y;
+
+      // 启动 1 秒长按定时器
+      this.backspaceTimer = setTimeout(() => {
+        if (this.activeKeyTag !== BS_TAG || this.backspaceSwiped) {
+          return;
+        }
+        this.suppressClick = true;
+        // 先清空编码缓冲区
+        clearBuffer();
+        // 开始快速删除
+        this.rapidDeleteActive = true;
+        this.rapidDeleteInterval = setInterval(() => {
+          if (this.activeKeyTag !== BS_TAG) {
+            this.stopRapidDelete();
+            return;
+          }
+          deleteOneChar();
+          this.playHaptic();
+        }, 100);
+      }, BS_LONG_PRESS_MS);
+
+    } else if (event.type === TouchType.Move) {
+      if (this.activeKeyTag !== BS_TAG) {
+        return;
+      }
+      const dy = event.touches[0].y - this.backspaceStartY;
+      if (dy < -BS_SWIPE_THRESHOLD) {
+        if (!this.backspaceSwiped) {
+          this.backspaceSwiped = true;
+          // 取消长按和快速删除
+          this.stopRapidDelete();
+          if (this.backspaceTimer !== -1) {
+            clearTimeout(this.backspaceTimer);
+            this.backspaceTimer = -1;
+          }
+          // 直接清屏
+          clearAllText();
+          this.playHaptic();
+          this.suppressClick = true;
+        }
+      }
+
+    } else if (event.type === TouchType.Up) {
+      if (this.activeKeyTag !== BS_TAG) {
+        return;
+      }
+      if (this.backspaceTimer !== -1) {
+        clearTimeout(this.backspaceTimer);
+        this.backspaceTimer = -1;
+      }
+      this.stopRapidDelete();
+      if (!this.suppressClick && !this.backspaceSwiped) {
+        if (this.englishMode) inputEnglishBackspace();
+        else inputBackspace();
+        this.suppressClick = true;
+      }
+      this.activeKeyTag = '';
+
+    } else if (event.type === TouchType.Cancel) {
+      if (this.activeKeyTag === BS_TAG) {
+        if (this.backspaceTimer !== -1) {
+          clearTimeout(this.backspaceTimer);
+          this.backspaceTimer = -1;
+        }
+        this.stopRapidDelete();
+        if (!this.suppressClick && !this.backspaceSwiped) {
+          if (this.englishMode) inputEnglishBackspace();
+          else inputBackspace();
+          this.suppressClick = true;
+        }
+        this.activeKeyTag = '';
+      }
+    }
+  }
+
+  private stopRapidDelete(): void {
+    if (this.rapidDeleteInterval !== -1) {
+      clearInterval(this.rapidDeleteInterval);
+      this.rapidDeleteInterval = -1;
+    }
+    this.rapidDeleteActive = false;
+  }
+}

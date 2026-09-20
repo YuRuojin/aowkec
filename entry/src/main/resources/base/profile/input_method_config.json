@@ -1,0 +1,20 @@
+{
+  "subtypes": [
+    {
+      "icon": "$media:layered_image",
+      "id": "huma_keyboard_cn",
+      "label": "$string:InputMethodSubtypeTiger_label",
+      "language": "zh",
+      "locale": "zh-CN",
+      "mode": "lower"
+    },
+    {
+      "icon": "$media:layered_image",
+      "id": "huma_keyboard_en",
+      "label": "$string:InputMethodSubtypeEnglish_label",
+      "language": "en",
+      "locale": "en-US",
+      "mode": "lower"
+    }
+  ]
+}

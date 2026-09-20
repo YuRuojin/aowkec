@@ -1,0 +1,59 @@
+{
+  "app": {
+    "products": [
+      {
+        "name": "default",
+        "signingConfig": "default",
+        "targetSdkVersion": "6.1.0(23)",
+        "compatibleSdkVersion": "6.1.0(23)",
+        "runtimeOS": "HarmonyOS",
+        "buildOption": {
+          "strictMode": {
+            "caseSensitiveCheck": true,
+            "useNormalizedOHMUrl": true
+          }
+        }
+      }
+    ],
+    "buildModeSet": [
+      {
+        "name": "debug"
+      },
+      {
+        "name": "release",
+        "buildOption": {
+          "debuggable": false
+        }
+      }
+    ],
+    "signingConfigs": [
+      {
+        "name": "default",
+        "material": {
+          "storePassword": "000000209AEF05238BA9AE99F8B5088685DAB3A24B5DC418BB4DE803C39A295FAC0FE0BE85B9D09ECCB3B939FADC05AC",
+          "certpath": "/storage/Users/currentUser/appdata/el2/base/com.huawei.devecostudio/files/ohos/config/default_aowkechyIiIgGm5H3pHPLzxAWVp0-eXM6e4if07-hjfC3Xc4k.cer",
+          "keyAlias": "debugKey",
+          "keyPassword": "000000209AEF05238BA9AE99F8B5088685DAB3A24B5DC418BB4DE803C39A295FAC0FE0BE85B9D09ECCB3B939FADC05AC",
+          "profile": "/storage/Users/currentUser/appdata/el2/base/com.huawei.devecostudio/files/ohos/config/default_aowkechyIiIgGm5H3pHPLzxAWVp0-eXM6e4if07-hjfC3Xc4k.p7b",
+          "signAlg": "SHA256withECDSA",
+          "storeFile": "/storage/Users/currentUser/appdata/el2/base/com.huawei.devecostudio/files/ohos/config/default_aowkechyIiIgGm5H3pHPLzxAWVp0-eXM6e4if07-hjfC3Xc4k.p12"
+        },
+        "type": "HarmonyOS"
+      }
+    ]
+  },
+  "modules": [
+    {
+      "name": "entry",
+      "srcPath": "./entry",
+      "targets": [
+        {
+          "name": "default",
+          "applyToProducts": [
+            "default"
+          ]
+        }
+      ]
+    }
+  ]
+}

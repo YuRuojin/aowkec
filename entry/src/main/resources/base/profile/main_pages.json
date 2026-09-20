@@ -1,0 +1,8 @@
+{
+  "src": [
+    "pages/Index",
+    "pages/KeyboardPage",
+    "pages/TestInput",
+    "pages/PhysicalKeyboardStatusBar"
+  ]
+}
