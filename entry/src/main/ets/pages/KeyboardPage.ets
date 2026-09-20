@@ -15,13 +15,14 @@ import { SYMBOL_KEYBOARD, SymbolCategory } from '../common/Symbols';
 import { BusinessError } from '@kit.BasicServicesKit';
 import {
   clearClipboardHistory, getClipboardItems,
-  removeClipboardItem, subscribeClipboardChange
+  removeClipboardItem, subscribeClipboardChange, ClipboardItem
 } from '../common/ClipboardHistory';
 import {
   hasUnreadClipboard, readCurrentPasteboard,
   markClipboardRead,
   subscribeUnreadClipboard
 } from '../common/ClipboardManager';
+import { extractVerifyCode } from '../common/VerifyCode';
 
 interface KeyDef {
   label: string;
@@ -175,9 +176,10 @@ struct KeyboardPage {
   private rapidDeleteActive: boolean = false;
   private fontRegistered: boolean = false;
   private shiftWindowTimer: number = -1;
+  private stackAreaHeight: number = 0;
 
   // Clipboard panel state
-  @State clipboardItems: string[] = [];
+  @State clipboardItems: ClipboardItem[] = [];
   @State clipboardHasNew: boolean = false;
   private clipboardUnsubscribe: (() => void) | null = null;
   private unreadUnsubscribe: (() => void) | null = null;
@@ -201,7 +203,7 @@ struct KeyboardPage {
     });
     this.clipboardItems = getClipboardItems();
     this.clipboardHasNew = hasUnreadClipboard();
-    this.clipboardUnsubscribe = subscribeClipboardChange((items: string[]) => {
+    this.clipboardUnsubscribe = subscribeClipboardChange((items: ClipboardItem[]) => {
       this.clipboardItems = items;
     });
     this.unreadUnsubscribe = subscribeUnreadClipboard((hasNew: boolean) => {
@@ -226,28 +228,6 @@ struct KeyboardPage {
   }
 
   /**
-   * 处理 PasteButton 临时授权结果：成功才读取剪贴板并插入。
-   * 由 buildClipboardPanel() 中 PasteButton.onClick 调用。
-   */
-  private handlePasteButtonResult(result: PasteButtonOnClickResult): void {
-    if (result !== PasteButtonOnClickResult.SUCCESS) {
-      hilog.warn(0x0001, 'KeyboardPage', 'PasteButton result: %{public}d', result);
-      return;
-    }
-    readCurrentPasteboard().then((text: string) => {
-      if (text.length > 0) {
-        inputDirectText(text);
-        this.playHaptic();
-        this.getUIContext().animateTo({ duration: 200 }, () => {
-          this.toolbarLayer = this.englishMode ? ToolbarLayer.ENGLISH : ToolbarLayer.COLLAPSED;
-        });
-      }
-    }).catch((err: BusinessError) => {
-      hilog.warn(0x0001, 'KeyboardPage', 'readCurrentPasteboard failed: %{public}s', err.message ?? '');
-    });
-  }
-
-  /**
    * 是否顶替工具栏/输入栏那一行显示粘贴板预览。
    * 仅在默认/英文/展开层显示，不抢候选/粘贴板/符号/emoji 面板的位置。
    */
@@ -264,35 +244,32 @@ struct KeyboardPage {
   }
 
   /**
-   * 取预览文本。
-   * 这里只能展示缓存版本（per-device），鸿蒙多端粘贴板共享把"系统当前最新内容"同步过来后，
-   * 如果本地缓存还没更新（典型场景：另一台设备刚复制），缓存值可能与系统当前值不同。
-   * 这种情况下用户需点击行内的 PasteButton 走 10s 临时授权读取并上屏最新内容。
+   * 取预览文本：直接显示缓存的最新一条粘贴记录内容。
+   * 系统不开放剪贴板内容给三方输入法，预览文字来自上次粘贴时记录的内容；
+   * 若连续复制多次未粘贴，显示会比系统剪贴板滞后一条，此时点行内 📋 粘贴键读到的一定是当前真实内容。
    */
   private getClipboardPreviewText(): string {
     if (this.clipboardItems.length > 0) {
-      const first = this.clipboardItems[0];
-      return this.previewText(first);
+      return this.previewText(this.clipboardItems[0].text);
     }
-    return '剪贴板有新的内容可粘贴';
+    return '';
   }
 
   /**
-   * 点击预览文字直接上屏：上屏缓存最新一条并标记已读（一次性）。
-   * 没缓存时跳到粘贴板面板。
+   * 点击预览文字：上屏缓存最新一条并标记已读（一次性提示，粘贴后消失）。
+   * 无缓存时跳到粘贴板面板。
    */
   private clickClipboardPreview(): void {
     this.playHaptic();
     if (this.clipboardItems.length > 0) {
-      const text = this.clipboardItems[0];
-      inputDirectText(text);
+      inputDirectText(this.clipboardItems[0].text);
       this.dismissClipboardPreview();
       this.getUIContext().animateTo({ duration: 200 }, () => {
         this.toolbarLayer = this.englishMode ? ToolbarLayer.ENGLISH : ToolbarLayer.COLLAPSED;
       });
-    } else {
-      this.toolbarLayer = ToolbarLayer.CLIPBOARD;
+      return;
     }
+    this.toolbarLayer = ToolbarLayer.CLIPBOARD;
   }
 
   /**
@@ -631,7 +608,7 @@ struct KeyboardPage {
       }
     }
       .width('100%').height('100%')
-      .justifyContent(FlexAlign.End)
+      .justifyContent(FlexAlign.Start)
       .backgroundColor($r('app.color.color_bg_keyboard'))
 
       // ========== 按键气泡浮层 ==========
@@ -687,6 +664,7 @@ struct KeyboardPage {
       this.stackGlobalX = newArea.globalPosition.x as number;
       this.stackGlobalY = newArea.globalPosition.y as number;
       if (newArea.height) {
+        this.stackAreaHeight = newArea.height as number;
         this.computeKeyDimensions(newArea.height as number);
       }
     })
@@ -1031,36 +1009,41 @@ struct KeyboardPage {
   @Builder
   buildClipboardPanel() {
     Column() {
+      // 最新一条包含短信验证码时提供一键填入（应用内置 IME 无短信读取权限，走剪贴板识别）
+      if (this.getLatestVerifyCode().length > 0) {
+        Button(`验证码 ${this.getLatestVerifyCode()} · 点击填入`)
+          .width('100%').height(40)
+          .fontSize(14)
+          .fontColor($r('app.color.color_text_on_accent'))
+          .backgroundColor($r('app.color.color_accent'))
+          .borderRadius(this.radiusSize)
+          .margin({ left: 8, right: 8, top: 4, bottom: 4 })
+          .onClick(() => {
+            inputDirectText(this.getLatestVerifyCode());
+            this.playHaptic();
+            this.getUIContext().animateTo({ duration: 200 }, () => {
+              this.toolbarLayer = this.englishMode ? ToolbarLayer.ENGLISH : ToolbarLayer.COLLAPSED;
+            });
+          })
+      }
+
       if (this.clipboardItems.length === 0) {
         Column({ space: 16 }) {
           Text('暂无粘贴记录')
             .fontSize(14).fontColor($r('app.color.color_text_tertiary'))
-          Text('通过下方"读取最新"按钮获取系统剪贴板内容')
+          Text('复制内容后，点击键盘上的 📋 提示条粘贴，内容会自动记录到这里')
             .fontSize(12).fontColor($r('app.color.color_text_tertiary'))
             .padding({ left: 24, right: 24 })
             .textAlign(TextAlign.Center)
-          // PasteButton 是应用内置 IME 唯一合规的"读剪贴板"入口：
-          // READ_PASTEBOARD 是 system_basic 受限权限，AGC 申请且仅系统级输入法可用，应用内置 IME 装不上
-          // 安全控件不支持 margin，间距交给外层 Column 的 space 参数
-          PasteButton({ icon: PasteIconStyle.LINES, text: PasteDescription.PASTE })
-            .height(40)
-            .fontSize(14)
-            .fontColor($r('app.color.color_text_on_accent'))
-            .backgroundColor($r('app.color.color_accent'))
-            .borderRadius(20)
-            .padding({ left: 20, right: 20 })
-            .onClick((event: ClickEvent, result: PasteButtonOnClickResult) => {
-              this.handlePasteButtonResult(result);
-            })
         }
-        .width('100%').layoutWeight(1)
+        .width('100%')
         .justifyContent(FlexAlign.Center).alignItems(HorizontalAlign.Center)
       } else {
         List() {
-          ForEach(this.clipboardItems, (text: string, idx: number) => {
+          ForEach(this.clipboardItems, (item: ClipboardItem, idx: number) => {
             ListItem() {
               Row() {
-                Text(this.previewText(text))
+                Text(this.previewText(item.text))
                   .fontSize(15)
                   .fontColor($r('app.color.color_key_text'))
                   .fontFamily('THFeon')
@@ -1075,7 +1058,7 @@ struct KeyboardPage {
                   .fontSize(18).fontColor($r('app.color.color_text_tertiary'))
                   .backgroundColor(Color.Transparent)
                   .onClick(() => {
-                    removeClipboardItem(text);
+                    removeClipboardItem(item);
                     this.playHaptic();
                   })
               }
@@ -1086,24 +1069,33 @@ struct KeyboardPage {
               .borderRadius(this.radiusSize)
               .margin({ left: 6, right: 6, top: 3, bottom: 3 })
               .onClick(() => {
-                inputDirectText(text);
+                inputDirectText(item.text);
                 this.playHaptic();
                 this.getUIContext().animateTo({ duration: 200 }, () => {
                   this.toolbarLayer = this.englishMode ? ToolbarLayer.ENGLISH : ToolbarLayer.COLLAPSED;
                 });
               })
             }
-          }, (text: string, idx: number) => `${idx}_${text.length}_${text.substring(0, 16)}`)
+          }, (item: ClipboardItem, idx: number) => `${idx}_${item.text.length}_${item.text.substring(0, 16)}`)
         }
-        .width('100%').layoutWeight(1)
+        .width('100%')
+        .constraintSize({ maxHeight: this.getClipboardMaxHeight() })
         .listDirection(Axis.Vertical)
         .scrollBar(BarState.Off)
         .edgeEffect(EdgeEffect.None)
         .padding({ top: 4, bottom: 4 })
       }
     }
-    .width('100%').layoutWeight(1)
+    .width('100%')
     .padding({ left: 2, right: 2, bottom: 6 })
+  }
+
+  /** 最新一条粘贴记录中识别出的短信验证码（无则返回空串） */
+  private getLatestVerifyCode(): string {
+    if (this.clipboardItems.length === 0) {
+      return '';
+    }
+    return extractVerifyCode(this.clipboardItems[0].text);
   }
 
   /** 取粘贴记录的预览文本（去除换行便于两行省略号显示） */
@@ -1115,37 +1107,34 @@ struct KeyboardPage {
   @Builder
   buildSymbolPanel() {
     Column() {
-      Grid() {
-        ForEach(this.getCurrentSymbolPage(), (item: string, idx: number) => {
-          GridItem() {
-            Button() {
-              Text(item)
-                .fontSize(this.getSymbolFontSize(item))
-                .fontFamily('THFeon')
-                .fontColor($r('app.color.color_key_text'))
-                .textAlign(TextAlign.Center)
-                .maxLines(1)
-            }
-              .width('100%').height(this.keyHeight * 0.82)
-              .backgroundColor($r('app.color.color_bg_card'))
-              .borderRadius(this.radiusSize)
-              .padding(0)
-              .onClick(() => {
-                inputDirectText(item);
-                this.playHaptic();
-              })
-          }
-        }, (item: string, idx: number) => `${item}_${idx}`)
+      // 符号键区: 3 行普通 Row（与主键盘字母行同写法），整区左右滑动翻页
+      Column() {
+        Row() {
+          ForEach(this.getSymbolRow(0), (item: string, idx: number) => {
+            this.symbolKeyButton(item)
+          }, (item: string, idx: number) => `${item}_${idx}`)
+        }
+        .width('100%').justifyContent(FlexAlign.Center)
 
-        // 退格固定占行3第9-10列（与参考布局一致，行3只有8个符号键）
-        GridItem() {
+        Row() {
+          ForEach(this.getSymbolRow(1), (item: string, idx: number) => {
+            this.symbolKeyButton(item)
+          }, (item: string, idx: number) => `${item}_${idx}`)
+        }
+        .width('100%').justifyContent(FlexAlign.Center)
+
+        // 行3: 8 个符号键 + 占 2 份宽度的退格键
+        Row() {
+          ForEach(this.getSymbolRow(2), (item: string, idx: number) => {
+            this.symbolKeyButton(item)
+          }, (item: string, idx: number) => `${item}_${idx}`)
           Button('⌫')
-            .width('100%').height(this.keyHeight * 0.82)
+            .layoutWeight(2).height(this.keyHeight)
             .fontSize(18)
             .fontColor($r('app.color.color_key_text_func'))
             .backgroundColor($r('app.color.color_bg_key_func'))
             .borderRadius(this.radiusSize)
-            .padding(0)
+            .margin(this.gapSize / 2)
             .onClick(() => {
               this.playHaptic();
               this.keepPanelLayer(() => {
@@ -1154,15 +1143,10 @@ struct KeyboardPage {
               }, ToolbarLayer.SYMBOL);
             })
         }
-        .columnStart(8)
-        .columnEnd(9)
+        .width('100%').justifyContent(FlexAlign.Center)
       }
-      .columnsTemplate('1fr 1fr 1fr 1fr 1fr 1fr 1fr 1fr 1fr 1fr')
-      .rowsGap(this.gapSize)
-      .columnsGap(this.gapSize)
       .width('100%')
-      .layoutWeight(1)
-      .padding({ left: 6, right: 6, top: this.gapSize })
+      .padding({ left: this.gapSize, right: this.gapSize, top: this.gapSize })
       .gesture(
         SwipeGesture({ direction: SwipeDirection.Horizontal })
           .onAction((event: GestureEvent) => {
@@ -1282,30 +1266,31 @@ struct KeyboardPage {
   @Builder
   buildNumpadPanel() {
     Column() {
-      Grid() {
-        ForEach(NUMPAD_GRID, (item: string, idx: number) => {
-          GridItem() {
-            Button(item)
-              .width('100%').height(this.keyHeight)
-              .fontSize(this.isNumpadDigit(item) ? 26 : 18)
-              .fontColor(this.isNumpadDigit(item) ?
-                $r('app.color.color_key_text') : $r('app.color.color_key_text_func'))
-              .fontWeight(this.isNumpadDigit(item) ? FontWeight.Medium : FontWeight.Regular)
-              .backgroundColor(item === '⌫' ?
-                $r('app.color.color_bg_key_func') : $r('app.color.color_bg_card'))
-              .borderRadius(this.radiusSize)
-              .padding(0)
-              .onClick(() => {
-                this.handleNumpadKey(item);
-              })
-          }
-        }, (item: string, idx: number) => `${item}_${idx}`)
+      // 数字键区: 3 行 × 5 列普通 Row（与主键盘同写法）
+      Column() {
+        Row() {
+          ForEach(this.getNumpadRow(0), (item: string, idx: number) => {
+            this.numpadKeyButton(item)
+          }, (item: string, idx: number) => `${item}_${idx}`)
+        }
+        .width('100%').justifyContent(FlexAlign.Center)
+
+        Row() {
+          ForEach(this.getNumpadRow(1), (item: string, idx: number) => {
+            this.numpadKeyButton(item)
+          }, (item: string, idx: number) => `${item}_${idx}`)
+        }
+        .width('100%').justifyContent(FlexAlign.Center)
+
+        Row() {
+          ForEach(this.getNumpadRow(2), (item: string, idx: number) => {
+            this.numpadKeyButton(item)
+          }, (item: string, idx: number) => `${item}_${idx}`)
+        }
+        .width('100%').justifyContent(FlexAlign.Center)
       }
-      .columnsTemplate('1fr 1fr 1fr 1fr 1fr')
-      .rowsGap(this.gapSize)
-      .columnsGap(this.gapSize)
       .width('100%')
-      .padding({ left: 6, right: 6, top: this.gapSize })
+      .padding({ left: this.gapSize, right: this.gapSize, top: this.gapSize })
 
       // 底栏: ABC | , | !?# | 0 | = | . | 回车
       Row() {
@@ -1417,6 +1402,62 @@ struct KeyboardPage {
     inputDirectText(item);
   }
 
+  /** 符号键: 与主键盘字母键同写法（普通 Button + 固定键高） */
+  @Builder
+  symbolKeyButton(item: string) {
+    Button() {
+      Text(item)
+        .fontSize(this.getSymbolFontSize(item))
+        .fontFamily('THFeon')
+        .fontColor($r('app.color.color_key_text'))
+        .textAlign(TextAlign.Center)
+        .maxLines(1)
+    }
+    .layoutWeight(1).height(this.keyHeight)
+    .backgroundColor($r('app.color.color_bg_card'))
+    .borderRadius(this.radiusSize)
+    .margin(this.gapSize / 2)
+    .onClick(() => {
+      inputDirectText(item);
+      this.playHaptic();
+    })
+  }
+
+  /** 取当前符号页的第 rowIdx 行（行1/行2 各 10 键，行3 最多 8 键） */
+  private getSymbolRow(rowIdx: number): string[] {
+    const page = this.getCurrentSymbolPage();
+    const start = rowIdx * 10;
+    const end = rowIdx === 2 ? Math.min(start + 8, page.length) : Math.min(start + 10, page.length);
+    if (start >= page.length) {
+      return [];
+    }
+    return page.slice(start, end);
+  }
+
+  /** 竖向数字键盘按键: 数字大字号、功能键灰色（与主键盘功能键同写法） */
+  @Builder
+  numpadKeyButton(item: string) {
+    Button(item)
+      .layoutWeight(1).height(this.keyHeight)
+      .fontSize(this.isNumpadDigit(item) ? 26 : 18)
+      .fontColor(this.isNumpadDigit(item) ?
+        $r('app.color.color_key_text') : $r('app.color.color_key_text_func'))
+      .fontWeight(this.isNumpadDigit(item) ? FontWeight.Medium : FontWeight.Regular)
+      .backgroundColor(item === '⌫' ?
+        $r('app.color.color_bg_key_func') : $r('app.color.color_bg_card'))
+      .borderRadius(this.radiusSize)
+      .margin(this.gapSize / 2)
+      .onClick(() => {
+        this.handleNumpadKey(item);
+      })
+  }
+
+  /** 取数字键盘网格的第 rowIdx 行（每行 5 键） */
+  private getNumpadRow(rowIdx: number): string[] {
+    const start = rowIdx * 5;
+    return NUMPAD_GRID.slice(start, start + 5);
+  }
+
   private getPageIndicatorArray(): number[] {
     const count = this.getCurrentSymbolPageCount();
     const arr: number[] = [];
@@ -1424,6 +1465,15 @@ struct KeyboardPage {
       arr.push(i);
     }
     return arr;
+  }
+
+  /** 粘贴板列表最大高度：面板总高 - 工具栏 - 底部留白，防止列表底端伸进系统条区域 */
+  private getClipboardMaxHeight(): number {
+    const reserved = this.keyHeight + 30;
+    if (this.stackAreaHeight <= reserved) {
+      return 300;
+    }
+    return this.stackAreaHeight - reserved;
   }
 
   // ========== 工具栏层: 颜文字 — ← + 标题 + ↓ ==========
@@ -1481,7 +1531,7 @@ struct KeyboardPage {
       }
       .columnsTemplate('1fr 1fr 1fr 1fr')
       .rowsGap(this.gapSize).columnsGap(this.gapSize)
-      .width('100%').layoutWeight(1)
+      .width('100%')
       .padding({ left: 6, right: 6 })
     }
     .width('100%')

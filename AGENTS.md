@@ -5,7 +5,7 @@
 HarmonyOS 输入法应用 (IME Kit)，使用 DevEco Studio 开发，ArkTS 语言。
 SDK: 6.1.0 (API Version 23)。
 
-## 本地 SDK 查询
+## 本地 SDK 查询（严格执行，遇到错误必须执行）
 
 不确定某个 API 怎么写（接口签名、参数类型、枚举取值、d.ts 声明细节）时，**先翻本地 SDK**，路径：`/mnt/d/HarmonyOS/OpenHarmony/SDK/23`。
 
@@ -15,12 +15,24 @@ SDK: 6.1.0 (API Version 23)。
 
 用法：用 Grep/Glob 在 `ets/api` / `ets/component` 下搜接口名（如 `grep -n "interface ButtonInterface" /mnt/d/HarmonyOS/OpenHarmony/SDK/23/ets/component/button.d.ts`），直接读 `.d.ts` 里的注释和类型定义。
 
-## 开发经验与陷阱（已踩过，勿再踩）
+## 剪贴板（重要权限结论，勿再调研）
+
+- **应用内置输入法读不了剪贴板**：`ohos.permission.READ_PASTEBOARD` 是受限权限，官方规定**仅系统级输入法可申请，应用内置输入法不能申请**（见华为受限权限清单）。
+  > ⚠️ 术语辨析：华为的"**系统级输入法**"指随系统预置、平台签名的系统应用（如小艺输入法）；本项目是 `InputMethodExtensionAbility` 普通应用形态的三方输入法——虽然能在任何应用弹出、出现在输入法切换列表，权限审核里仍算"应用内置输入法"。**例外：PC/2in1 设备上所有应用均可申请 READ_PASTEBOARD**（首次默认授予），将来 PC 版可按设备类型分支实现自动读取。
+  > 本项目唯一合规的读取途径是 **PasteButton 安全控件**（点击后 10s 临时授权）。
+- `pasteboard.on('update')` 监听和 `getChangeCount()` **不需要权限**——可以探测"有新复制"但读不到内容。所以剪贴板历史只能在 PasteButton 读取时写入，**不可能做到"复制即自动记录"**（用户曾要求，已确认不可行并解释）。
+  > 补充结论（用户曾提议"复制时自动触发粘贴动作来记录"，已否决）：不可行。① 所有读 API 都在粘贴板服务端做同一权限校验，无客户端绕路；② PasteButton 的 10s 临时授权绑定真实用户手势，无法编程触发。
+- 预览条行为（用户定稿）：复制后顶栏显示**缓存最新一条的内容**（单击文字上屏 / ×忽略，两种都视为已读、提示一次性消失）；**不要显示"剪贴板有新的内容可粘贴"之类的通用提示句**（曾因此一直被投诉）。已知局限：系统不给三方输入法剪贴板内容，连续复制多次未粘贴时文字会滞后一条，此时行内 📋 粘贴键读到的才是当前真实内容。
+- **短信验证码无官方 API 对三方输入法开放**（系统不暴露短信内容）。合规做法：从剪贴板文本识别验证码（`common/VerifyCode.ets`，只认"验证码/校验码/code"上下文邻近的 4-8 位数字或纯 4-8 位数字），在粘贴板面板提供一键填入。
+
+## 开发经验与陷阱（非一定是描述的问题，需勤改进）
 
 - **ArkUI 手势枚举**：`SwipeDirection` 只有 `None/Horizontal/Vertical`，**没有 Left/Right**。滑动方向用 `SwipeGestureEvent.angle` 判定（x 轴正向为 0°，逆时针增大：右滑≈0°，左滑≈±180°）。
 - **`Button()` 无参构造合法**：`ButtonInterface` 有 `(): ButtonAttribute` 重载，做空背景按键（如空格条）可以直接 `Button()` 不给文字。
 - **`GridItem.columnStart/columnEnd` 是 0 基**索引，且是格子索引不是像素。
 - **面板层陷阱**：`InputState` 的 `inputBackspace/inputSpaceOrCommit/inputReturn/inputSelectCandidate` 等会回调 `onToolbarLayer(COLLAPSED)`。在符号/数字等自定义面板内调用这些函数后，必须手动把 `toolbarLayer` 恢复成当前面板层（见 `KeyboardPage.keepPanelLayer`），否则用户按一下退格/空格就被踢回主键盘。
+- **IME 面板高度与系统导航条**：输入法面板窗口底部会被系统导航条/输入法切换条**覆盖**。主键盘的做法是**唯一验证可靠**的：内容从上往下连续排列（普通 Row + `computeKeyDimensions` 算出的固定键高），底部留 ~7% 空隙（`/5.4` 系数），底栏自然落在安全区。**学它**：自定义面板（符号/数字）也一律用普通 Row 堆叠、固定键高，不要用 Grid 装键盘按键（Grid 在该面板环境下出现了无法解释的行高/留白异常），不要在容器上挂纵向 `layoutWeight(1)`（会把底栏顶进系统条区域）。
+- **失败教训（勿重蹈）**：① 曾用 `getWindowAvoidArea(TYPE_NAVIGATION_INDICATOR)` 查避让区做底部 padding——方向官方但**异步 Promise 返回后重算键高，导致同一面板键高在两版间跳动**（同构面板渲染出两种布局）；若再用，必须在初次布局前同步拿到值。② API 23 的 `UIContext` 没有 `getWindow()` 方法。③ 面板内容总高要算进进度条等额外开销（符号面板 = 工具栏 + 3 行 + 进度条 + 底栏 ≈ 5.4×键高 + 15px，比主键盘略高，底栏会稍微探入系统条上缘——当前可接受；要完全避开需把键高系数从 5.4 调到 ~5.5）。
 - **构建与签名**：WSL 里没有 hvigor 工具链（hvigor 只随 DevEco 发布，npm 装不到），构建一律在 DevEco Studio（Windows 侧）做。`SignHap` 报 `Invalid storeFile value` 说明 `build-profile.json5` 里签名文件路径失效（常见于配置从别的机器/环境带过来）；修复：DevEco → File → Project Structure → Signing Configs → 勾选 Automatically generate signature（需登录华为账号）重新生成本地 p12/cer/p7b。只想验证编译时把 `signingConfigs` 清空即可，hvigor 会 WARN 跳过签名（产物未签名，不能装真机）。⚠️ 清空后重新自动签名，IDE **只会重写 signingConfigs 块，不会恢复 product 里的 `signingConfig` 引用**——需在 build-profile.json5 的 product 中手动加回 `"signingConfig": "default"`，否则产物仍未签名。验证签名材料是否真生成：查看 `C:\Users\<用户>\.ohos\config\` 下是否有与配置同名的 .p12/.cer/.p7b。
 
 ## 键盘布局参考资料
@@ -28,95 +40,6 @@ SDK: 6.1.0 (API Version 23)。
 - 参考截图：`other/参考键盘布局/`（23 张，符号/数字键盘布局的字面依据）
 - **转录文件：`other/参考键盘布局/键盘布局转录.md`**——全部截图的逐键文字转录 + 存疑字符清单。复刻布局时先读它，不要重复识图；存疑字符实现前用原输入法核对。
 - 符号键盘统一结构：工具栏 8 图标（🕐 1?# ( ) → ±÷ ① ◇ [全]）；符号区 10×2 + 行3 8键 + 退格占 9-10 列；底栏 `ABC | , | 12/34 | 空格 | . | 回车`；进度条分页。竖向数字键盘：5 列（左 + - *，右 / ␣ ⌫），底栏 `ABC , !?# 0 = . →`，"保存状态"直到按 ABC。
-
-## 文档查询策略
-
-本项目核心依赖是华为 HarmonyOS 官方文档。开发过程中涉及 API 用法、接口签名、参数含义、版本差异、示例代码等问题时，**必须优先调用本地离线检索工具 `hmos-docs-search`（见下）**；本地搜不到时再回退到 WebSearch 联网查询。
-
-### 首选：本地离线检索（hmos-docs-search）
-
-数据来源：`@deveco/deveco-cli@1.0.0` npm 包内的 `docs.zip`（2026-06 快照），覆盖 6 个 catalog 共 22534 个 .md，已解压到 `/mnt/linux_share/code/DevEcoStudioProjects/harmonyos-docs/docs/`。
-
-**调用方式**
-
-工具路径：`/mnt/linux_share/code/DevEcoStudioProjects/harmonyos-docs/bin/hmos-docs-search`
-
-> ⚠️ **智能体调用必须用绝对路径**。工具已写入 `~/.bashrc`，但智能体的 Bash 工具不会 source 用户 rc 文件，相对路径或裸命令 `hmos-docs-search` 会失败。
-
-```bash
-HMOS=/mnt/linux_share/code/DevEcoStudioProjects/harmonyos-docs/bin/hmos-docs-search
-
-# 关键词搜索（多个关键词 = OR 匹配，大小写不敏感）
-$HMOS search inputMethodEngine.getKeyboardDelegate
-$HMOS search "实现一个输入法" --catalog 开发指南
-$HMOS search "物理键盘" --catalog FAQ -n 5
-
-# 按文档 ID 读全文（path 是 search 输出里的 path，去掉 .md 后缀）
-$HMOS read 开发指南/IME_Kit_输入法开发服务/实现一个输入法应用/inputmethod-application-guide
-
-# JSON 输出（智能体解析更稳）
-$HMOS search inputMethodEngine --catalog API参考 --format json -n 5
-
-# 列出 6 个 catalog
-$HMOS catalog
-
-# 其它
-$HMOS path    # docs 根目录
-$HMOS stats   # 统计概览
-```
-
-**catalog 别名（更短更好记）**
-
-| 别名 | 真实目录 |
-|---|---|
-| `guide` / `guides` / `开发指南` | 开发指南 |
-| `api` / `ref` / `API参考` | API参考 |
-| `best` / `最佳实践` | 最佳实践 |
-| `faq` | FAQ |
-| `changelog` / `变更预告` | 变更预告 |
-| `release` / `版本说明` | 版本说明 |
-
-**重要约束**
-
-- **精确查询务必带 `--catalog`**：单 catalog < 4000 文件稳跑；全 docs 2.2 万文件首次遍历会触发 SMB fd 限制，工具自动 fallback 到逐 catalog 串行（能用但慢 5-10 倍）。
-- **JSON 解析路径**：`output.results[].path` 是相对 docs 根的路径（如 `API参考/IME_Kit_.../js-apis-inputmethodengine.md`）；要读全文时去掉 `.md` 后缀喂给 `$HMOS read`。
-- **版本组织**：本地文档**不按 V23 标签**，按发布日期分目录（`5_0_x`/`6_0_x`/`6_1_x`/`26_0_0`）。搜当前 API 23 对应内容时加版本关键词过滤（如 `search "输入法" 6_1`）。API 23 对应 SDK 6.1.0，主要在 `6_1_*` 和 `26_0_0` 目录里。
-- **环境变量**：`HMOS_DOCS_DIR` 覆盖 docs 根目录；`RG_BIN` 指定 ripgrep 路径（脚本会自动探测 nvm 下 codex 自带的 rg）。
-- **已知缺漏**：解压时 Scenario_Fusion_Kit 子目录下 65 个文件因 SMB fd 限制未解压（与本项目 IME Kit 无关）。
-
-### 兜底：WebSearch 联网查询
-
-仅在以下场景回退到 WebSearch：
-- 本地搜不到（preview/Beta 阶段新增 API、跨版本新接口）
-- 需要 device.harmonyos.com 英文原版（中文版搜不全时）
-- 需要 OpenHarmony Gitee 仓库（`gitee.com/openharmony/docs`）的可运行示例代码
-
-### 关键前提
-
-- **WebFetch 对 developer.huawei.com 被拦截**，只能通过 WebSearch 的搜索摘要获取内容。因此需要靠多角度并行搜索来补偿，从同一页面提取尽量完整的代码和说明。
-- **WebFetch 对 device.harmonyos.com 可能可用**，该域名为英文版文档，可作为备选路径获取完整页面内容。
-
-### 文档 URL 模式
-
-| 文档类型 | URL 模式 |
-|---------|---------|
-| 开发指南 | `developer.huawei.com/consumer/cn/doc/harmonyos-guides-V{version}/...` |
-| API 参考 | `developer.huawei.com/consumer/cn/doc/harmonyos-references-V{version}/...` |
-| 常见问题 | `developer.huawei.com/consumer/cn/doc/harmonyos-faqs-V{version}/...` |
-| 架构指南 | `developer.huawei.com/consumer/cn/doc/architecture-guides/...` |
-| 最佳实践 | `developer.huawei.com/consumer/cn/doc/best-practices-V{version}/...` |
-| 英文版文档 | `device.harmonyos.com/en/docs/...` |
-
-### 搜索策略（重要）
-
-由于 WebFetch 不可用，每次查一个 API 或功能时，**并行发起多路搜索**，从不同角度提取同一个页面的完整内容：
-
-1. **指南 + 参考双线并行**：同时搜索 `<功能名> site:developer.huawei.com harmonyos-guides` 和 `<类名/接口名> site:developer.huawei.com harmonyos-references`，一份获取用法示例，一份获取准确签名。
-2. **中英文双线并行**：中文搜 `developer.huawei.com`，英文搜 `device.harmonyos.com`，两边内容可能互补。英文版 WebFetch 可直接读取完整页面。
-3. **API 精确搜索**：用完整的类名.方法名 或 import 路径作为关键词（如 `inputMethodEngine.getKeyboardDelegate`、`@kit.IMEKit`），提高命中精度。
-4. **OpenHarmony Gitee 官方仓库兜底**：华为开发者官网的 API Reference 页面经常搜索不到或内容不完整，此时搜 `<关键词> site:gitee.com/openharmony/docs`，OpenHarmony 官方文档仓库中有完整的 API 参考（`js-apis-inputmethodengine.md`）和带可运行示例代码的开发指南（`inputmethodextentionability.md`），里面包含准确的接口签名、参数含义和示例。
-5. **版本号灵活尝试**：优先搜项目对应的 API Version (V23)，若未找到则去掉版本号搜最新版，再检查版本差异。
-6. **FAQ 兜底**：遇到报错信息或边界行为，额外搜 `<关键词> site:developer.huawei.com faqs`。
 
 ### 关键经验：API 命名对齐官方示例
 

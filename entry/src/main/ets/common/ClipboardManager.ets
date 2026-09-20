@@ -139,7 +139,7 @@ export function readCurrentPasteboard(): Promise<string> {
         notifyUnread();
       }
       if (text.length > 0) {
-        addClipboardItem(text);
+        addClipboardItem(text, gLastSeenChangeCount);
       }
       resolve(text);
     }).catch((err: BusinessError) => {
@@ -151,6 +151,11 @@ export function readCurrentPasteboard(): Promise<string> {
 
 export function refreshClipboardState(): void {
   checkPasteboardState();
+}
+
+/** 当前系统剪贴板的 changeCount（update 事件或读取时刷新），供 UI 判断缓存内容是否仍然最新 */
+export function getCurrentChangeCount(): number {
+  return gLastSeenChangeCount;
 }
 
 /**

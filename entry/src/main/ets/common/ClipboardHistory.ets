@@ -11,12 +11,18 @@ const CHANGE_COUNT_KEY = 'change_count';
 const MAX_ITEMS = 30;
 const MAX_ITEM_LENGTH = 4096;
 
+/** 粘贴记录项：text 为内容，changeCount 为读取时系统剪贴板的 changeCount（-1 表示未知/旧数据） */
+export interface ClipboardItem {
+  text: string;
+  changeCount: number;
+}
+
 interface Listener {
-  cb: (items: string[]) => void;
+  cb: (items: ClipboardItem[]) => void;
 }
 
 let gPrefs: preferences.Preferences | null = null;
-let gItems: string[] = [];
+let gItems: ClipboardItem[] = [];
 let gLoaded: boolean = false;
 let gInitPromise: Promise<void> | null = null;
 const gListeners: Listener[] = [];
@@ -38,6 +44,19 @@ function trimText(text: string): string {
   return text.substring(0, MAX_ITEM_LENGTH);
 }
 
+/** 兼容旧版纯字符串存储 */
+function toItem(raw: object): ClipboardItem | null {
+  if (typeof raw === 'string') {
+    const s = raw as string;
+    return s.length > 0 ? { text: s, changeCount: -1 } : null;
+  }
+  const item = raw as ClipboardItem;
+  if (item && typeof item.text === 'string' && item.text.length > 0) {
+    return { text: item.text, changeCount: typeof item.changeCount === 'number' ? item.changeCount : -1 };
+  }
+  return null;
+}
+
 async function ensureLoaded(context: common.Context): Promise<void> {
   if (gLoaded) {
     return;
@@ -49,9 +68,16 @@ async function ensureLoaded(context: common.Context): Promise<void> {
     try {
       gPrefs = await preferences.getPreferences(context, STORE_NAME);
       const raw = gPrefs.getSync(ITEMS_KEY, '[]') as string;
-      const parsed = JSON.parse(raw) as string[];
+      const parsed = JSON.parse(raw) as object[];
       if (Array.isArray(parsed)) {
-        gItems = parsed.filter((s) => typeof s === 'string' && s.length > 0).slice(0, MAX_ITEMS);
+        gItems = [];
+        for (const r of parsed) {
+          const item = toItem(r);
+          if (item) {
+            gItems.push(item);
+          }
+        }
+        gItems = gItems.slice(0, MAX_ITEMS);
       } else {
         gItems = [];
       }
@@ -86,19 +112,21 @@ export async function initClipboardHistory(context: common.Context): Promise<voi
   await ensureLoaded(context);
 }
 
-export function addClipboardItem(text: string): void {
+export function addClipboardItem(text: string, changeCount: number): void {
   const trimmed = trimText(text);
   if (trimmed.length === 0) {
     return;
   }
-  const existingIdx = gItems.indexOf(trimmed);
+  const existingIdx = gItems.findIndex((item: ClipboardItem) => item.text === trimmed);
   if (existingIdx === 0) {
+    gItems[0].changeCount = changeCount;
+    persist();
     return;
   }
   if (existingIdx > 0) {
     gItems.splice(existingIdx, 1);
   }
-  gItems.unshift(trimmed);
+  gItems.unshift({ text: trimmed, changeCount: changeCount });
   if (gItems.length > MAX_ITEMS) {
     gItems.length = MAX_ITEMS;
   }
@@ -106,8 +134,8 @@ export function addClipboardItem(text: string): void {
   notifyListeners();
 }
 
-export function removeClipboardItem(text: string): void {
-  const idx = gItems.indexOf(text);
+export function removeClipboardItem(item: ClipboardItem): void {
+  const idx = gItems.findIndex((it: ClipboardItem) => it.text === item.text);
   if (idx < 0) {
     return;
   }
@@ -125,7 +153,7 @@ export function clearClipboardHistory(): void {
   notifyListeners();
 }
 
-export function getClipboardItems(): string[] {
+export function getClipboardItems(): ClipboardItem[] {
   return gItems.slice();
 }
 
@@ -156,7 +184,7 @@ export function setStoredChangeCount(count: number): void {
   }
 }
 
-export function subscribeClipboardChange(cb: (items: string[]) => void): () => void {
+export function subscribeClipboardChange(cb: (items: ClipboardItem[]) => void): () => void {
   const listener: Listener = { cb };
   gListeners.push(listener);
   if (gLoaded) {
