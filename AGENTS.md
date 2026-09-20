@@ -1,9 +1,33 @@
-# CLAUDE.md
+# AGENTS.md
 
 ## 项目概述
 
 HarmonyOS 输入法应用 (IME Kit)，使用 DevEco Studio 开发，ArkTS 语言。
 SDK: 6.1.0 (API Version 23)。
+
+## 本地 SDK 查询
+
+不确定某个 API 怎么写（接口签名、参数类型、枚举取值、d.ts 声明细节）时，**先翻本地 SDK**，路径：`/mnt/d/HarmonyOS/OpenHarmony/SDK/23`。
+
+- `ets/api/`：ArkTS 系统 API 的 `.d.ts` 声明（如 `@kit.IMEKit.d.ts`、`@ohos.inputMethodEngine.d.ts`），是接口签名、参数/返回类型、枚举常量的权威来源。
+- `ets/component/`：**ArkUI 组件声明**（button.d.ts、gesture.d.ts、grid.d.ts 等），写 ArkUI 布局/手势时的权威来源——文档没写清的细节先查这里，不要凭记忆臆想。
+- `js/api/`：JS API 声明；`native/`：Native 头文件；`toolchains/`：编译工具链。
+
+用法：用 Grep/Glob 在 `ets/api` / `ets/component` 下搜接口名（如 `grep -n "interface ButtonInterface" /mnt/d/HarmonyOS/OpenHarmony/SDK/23/ets/component/button.d.ts`），直接读 `.d.ts` 里的注释和类型定义。
+
+## 开发经验与陷阱（已踩过，勿再踩）
+
+- **ArkUI 手势枚举**：`SwipeDirection` 只有 `None/Horizontal/Vertical`，**没有 Left/Right**。滑动方向用 `SwipeGestureEvent.angle` 判定（x 轴正向为 0°，逆时针增大：右滑≈0°，左滑≈±180°）。
+- **`Button()` 无参构造合法**：`ButtonInterface` 有 `(): ButtonAttribute` 重载，做空背景按键（如空格条）可以直接 `Button()` 不给文字。
+- **`GridItem.columnStart/columnEnd` 是 0 基**索引，且是格子索引不是像素。
+- **面板层陷阱**：`InputState` 的 `inputBackspace/inputSpaceOrCommit/inputReturn/inputSelectCandidate` 等会回调 `onToolbarLayer(COLLAPSED)`。在符号/数字等自定义面板内调用这些函数后，必须手动把 `toolbarLayer` 恢复成当前面板层（见 `KeyboardPage.keepPanelLayer`），否则用户按一下退格/空格就被踢回主键盘。
+- **构建与签名**：WSL 里没有 hvigor 工具链（hvigor 只随 DevEco 发布，npm 装不到），构建一律在 DevEco Studio（Windows 侧）做。`SignHap` 报 `Invalid storeFile value` 说明 `build-profile.json5` 里签名文件路径失效（常见于配置从别的机器/环境带过来）；修复：DevEco → File → Project Structure → Signing Configs → 勾选 Automatically generate signature（需登录华为账号）重新生成本地 p12/cer/p7b。只想验证编译时把 `signingConfigs` 清空即可，hvigor 会 WARN 跳过签名（产物未签名，不能装真机）。⚠️ 清空后重新自动签名，IDE **只会重写 signingConfigs 块，不会恢复 product 里的 `signingConfig` 引用**——需在 build-profile.json5 的 product 中手动加回 `"signingConfig": "default"`，否则产物仍未签名。验证签名材料是否真生成：查看 `C:\Users\<用户>\.ohos\config\` 下是否有与配置同名的 .p12/.cer/.p7b。
+
+## 键盘布局参考资料
+
+- 参考截图：`other/参考键盘布局/`（23 张，符号/数字键盘布局的字面依据）
+- **转录文件：`other/参考键盘布局/键盘布局转录.md`**——全部截图的逐键文字转录 + 存疑字符清单。复刻布局时先读它，不要重复识图；存疑字符实现前用原输入法核对。
+- 符号键盘统一结构：工具栏 8 图标（🕐 1?# ( ) → ±÷ ① ◇ [全]）；符号区 10×2 + 行3 8键 + 退格占 9-10 列；底栏 `ABC | , | 12/34 | 空格 | . | 回车`；进度条分页。竖向数字键盘：5 列（左 + - *，右 / ␣ ⌫），底栏 `ABC , !?# 0 = . →`，"保存状态"直到按 ABC。
 
 ## 文档查询策略
 
@@ -17,7 +41,7 @@ SDK: 6.1.0 (API Version 23)。
 
 工具路径：`/mnt/linux_share/code/DevEcoStudioProjects/harmonyos-docs/bin/hmos-docs-search`
 
-> ⚠️ **智能体调用必须用绝对路径**。工具已写入 `~/.bashrc`，但 Claude Code 的 Bash 工具不会 source 用户 rc 文件，相对路径或裸命令 `hmos-docs-search` 会失败。
+> ⚠️ **智能体调用必须用绝对路径**。工具已写入 `~/.bashrc`，但智能体的 Bash 工具不会 source 用户 rc 文件，相对路径或裸命令 `hmos-docs-search` 会失败。
 
 ```bash
 HMOS=/mnt/linux_share/code/DevEcoStudioProjects/harmonyos-docs/bin/hmos-docs-search

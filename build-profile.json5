@@ -29,16 +29,39 @@
     "signingConfigs": [
       {
         "name": "default",
+        "type": "HarmonyOS",
         "material": {
-          "storePassword": "000000209AEF05238BA9AE99F8B5088685DAB3A24B5DC418BB4DE803C39A295FAC0FE0BE85B9D09ECCB3B939FADC05AC",
-          "certpath": "/storage/Users/currentUser/appdata/el2/base/com.huawei.devecostudio/files/ohos/config/default_aowkechyIiIgGm5H3pHPLzxAWVp0-eXM6e4if07-hjfC3Xc4k.cer",
+          "certpath": "C:\\Users\\YuRuojin\\.ohos\\config\\default_aowkec_Uct3vyI2qe9LgGiJFR0cR3gHpiIp99RILXy4mys7G5Y=.cer",
           "keyAlias": "debugKey",
-          "keyPassword": "000000209AEF05238BA9AE99F8B5088685DAB3A24B5DC418BB4DE803C39A295FAC0FE0BE85B9D09ECCB3B939FADC05AC",
-          "profile": "/storage/Users/currentUser/appdata/el2/base/com.huawei.devecostudio/files/ohos/config/default_aowkechyIiIgGm5H3pHPLzxAWVp0-eXM6e4if07-hjfC3Xc4k.p7b",
+          "keyPassword": "0000001B07C46B61A8C8BB80D37243EA7A4947C947A678593EA93E22EBBC8E95CF2871866EAB155ABA2564",
+          "profile": "C:\\Users\\YuRuojin\\.ohos\\config\\default_aowkec_Uct3vyI2qe9LgGiJFR0cR3gHpiIp99RILXy4mys7G5Y=.p7b",
           "signAlg": "SHA256withECDSA",
-          "storeFile": "/storage/Users/currentUser/appdata/el2/base/com.huawei.devecostudio/files/ohos/config/default_aowkechyIiIgGm5H3pHPLzxAWVp0-eXM6e4if07-hjfC3Xc4k.p12"
-        },
-        "type": "HarmonyOS"
+          "storeFile": "C:\\Users\\YuRuojin\\.ohos\\config\\default_aowkec_Uct3vyI2qe9LgGiJFR0cR3gHpiIp99RILXy4mys7G5Y=.p12",
+          "storePassword": "0000001B5585B277BF216B589FA07599BB978317A101B620E2FFCAD2BC0000CF985B7738A791EA2EA86C61"
+        }
+      }
+    ],
+    "capabilities": [
+      {
+        "bundleName": "com.example.aowkec",
+        "config": [
+          {
+            "name": "webAccessServiceForAIQA",
+            "capability": "webAccessServiceForAIQA"
+          },
+          {
+            "name": "Device status detection",
+            "capability": "com.huawei.service.device_security.device_verify"
+          },
+          {
+            "name": "Map Kit",
+            "capability": "com.huawei.service.mapkit"
+          },
+          {
+            "name": "Safety Detect",
+            "capability": "com.huawei.service.device_security.safety_detect"
+          }
+        ]
       }
     ]
   },

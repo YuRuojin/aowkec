@@ -10,6 +10,7 @@ export enum ToolbarLayer {
   CANDIDATE,
   CLIPBOARD,
   SYMBOL,
+  NUMPAD,
   ENGLISH,
   EMOJI
 }
