@@ -23,6 +23,12 @@ import {
   subscribeUnreadClipboard
 } from '../common/ClipboardManager';
 import { extractVerifyCode } from '../common/VerifyCode';
+import {
+  computeMetricsPair, DEFAULT_KEY_HEIGHT,
+  LayoutOptions, DEFAULT_LAYOUT_OPTIONS
+} from '../common/LayoutMetrics';
+import { KeyRow } from '../common/KeyRow';
+import { getLayoutOptions, loadLayoutOptions, subscribeLayoutOptions } from '../common/LayoutSettings';
 
 interface KeyDef {
   label: string;
@@ -30,6 +36,15 @@ interface KeyDef {
   code: string;
   width: number;
   isFunc: boolean;
+}
+
+interface BarKeyDef {
+  label: string;   // 支持 '\n' 表示双行（如 '12\n34'）
+  weight: number;
+  kind: 'card' | 'bar' | 'accent';
+  /** 数字大字号键（底栏 '0'） */
+  digit?: boolean;
+  onTap: () => void;
 }
 
 const ROW_Q: KeyDef[] = [
@@ -150,16 +165,33 @@ struct KeyboardPage {
   @State stackGlobalX: number = 0;
   @State stackGlobalY: number = 0;
 
-  // Adaptive key dimensions
-  @State keyHeight: number = 52;
-  @State gapSize: number = 5;
-  @State radiusSize: number = 7;
+  // Adaptive key dimensions（单一几何源：LayoutMetrics，初值为首帧保守值）
+  @State keyHeight: number = DEFAULT_KEY_HEIGHT;
+  @State gapSize: number = Math.floor(DEFAULT_KEY_HEIGHT * 0.1);
+  @State radiusSize: number = Math.floor(DEFAULT_KEY_HEIGHT * 0.13);
   @State bubbleW: number = 56;
   @State bubbleH: number = 56;
   @State bubbleTwoW: number = 96;
   @State bubbleTwoH: number = 56;
   @State bubbleGapSize: number = 6;
   @State bubbleRadius: number = 10;
+  @State keyFont: number = 20;
+  @State subFont: number = 10;
+  @State funcFont: number = 18;
+  @State barFont: number = 13;
+  @State toolbarBtnH: number = 36;
+  @State toolbarIcon: number = 18;
+  @State toolbarText: number = 15;
+  // 底部总留白（safeBottom + 残留，C：可计算可调）；符号面板间隙/底部留白独立一份（键高全局统一）
+  @State bottomPadding: number = 30;
+  @State symGapSize: number = Math.floor(DEFAULT_KEY_HEIGHT * 0.1);
+  @State symBottomPadding: number = 30;
+  private layoutOptions: LayoutOptions = {
+    keyScale: DEFAULT_LAYOUT_OPTIONS.keyScale,
+    bottomAdjust: DEFAULT_LAYOUT_OPTIONS.bottomAdjust,
+    panelScale: DEFAULT_LAYOUT_OPTIONS.panelScale
+  };
+  private layoutUnsubscribe: (() => void) | null = null;
 
   // Touch tracking (non-reactive)
   private activeKeyTag: string = '';
@@ -189,6 +221,19 @@ struct KeyboardPage {
     if (hostContext) {
       initHapticSettings(hostContext);
     }
+    // 设置热更新：InputMethodService 每次 inputStart 触发 loadLayoutOptions → 回调 → 重算。
+    // 必须先订阅再加载，首次加载（含 onAreaChange 先到的竞态）也经此路径收敛。
+    this.layoutUnsubscribe = subscribeLayoutOptions(() => {
+      this.layoutOptions = getLayoutOptions();
+      // 强制重算：清掉 lastAppliedHeight 对同高度的短路
+      this.lastAppliedHeight = 0;
+      if (this.stackAreaHeight > 0) {
+        this.computeKeyDimensions(this.stackAreaHeight);
+      }
+    });
+    if (hostContext) {
+      loadLayoutOptions(hostContext);
+    }
     this.registerFonts();
     this.currentMode = getTableMode();
     setOnRefresh(() => {
@@ -213,6 +258,10 @@ struct KeyboardPage {
   }
 
   aboutToDisappear(): void {
+    if (this.layoutUnsubscribe) {
+      this.layoutUnsubscribe();
+      this.layoutUnsubscribe = null;
+    }
     if (this.clipboardUnsubscribe) {
       this.clipboardUnsubscribe();
       this.clipboardUnsubscribe = null;
@@ -244,38 +293,9 @@ struct KeyboardPage {
   }
 
   /**
-   * 取预览文本：直接显示缓存的最新一条粘贴记录内容。
-   * 系统不开放剪贴板内容给三方输入法，预览文字来自上次粘贴时记录的内容；
-   * 若连续复制多次未粘贴，显示会比系统剪贴板滞后一条，此时点行内 📋 粘贴键读到的一定是当前真实内容。
-   */
-  private getClipboardPreviewText(): string {
-    if (this.clipboardItems.length > 0) {
-      return this.previewText(this.clipboardItems[0].text);
-    }
-    return '';
-  }
-
-  /**
-   * 点击预览文字：上屏缓存最新一条并标记已读（一次性提示，粘贴后消失）。
-   * 无缓存时跳到粘贴板面板。
-   */
-  private clickClipboardPreview(): void {
-    this.playHaptic();
-    if (this.clipboardItems.length > 0) {
-      inputDirectText(this.clipboardItems[0].text);
-      this.dismissClipboardPreview();
-      this.getUIContext().animateTo({ duration: 200 }, () => {
-        this.toolbarLayer = this.englishMode ? ToolbarLayer.ENGLISH : ToolbarLayer.COLLAPSED;
-      });
-      return;
-    }
-    this.toolbarLayer = ToolbarLayer.CLIPBOARD;
-  }
-
-  /**
-   * 预览行内 PasteButton 的回调：用户主动点击触发 10s 临时授权，
-   * 读取系统当前最新内容（覆盖多端同步场景下的本地缓存）并上屏。
-   * readCurrentPasteboard 内部已经把 changeCount 同步到 stored 并清 gUnread，等价于一次性。
+   * 点击"粘贴"键（PasteButton 回调）：用户主动点击触发 10s 临时授权，
+   * 读到系统当前真实内容后直接上屏并关闭本行，一步到位。
+   * readCurrentPasteboard 内部已把 changeCount 同步到 stored 并清 gUnread（行随之消失）。
    */
   private handlePreviewPasteButtonResult(result: PasteButtonOnClickResult): void {
     if (result !== PasteButtonOnClickResult.SUCCESS) {
@@ -325,23 +345,49 @@ struct KeyboardPage {
     triggerConfiguredHaptic();
   }
 
-  /** 根据可用面板高度动态计算按键尺寸与间距 */
+  private lastAppliedHeight: number = 0;
+
+  /** 根据可用面板高度动态计算按键尺寸（单一几何源：LayoutMetrics，主/符号共用同一键高） */
   private computeKeyDimensions(areaHeight: number): void {
-    const padBottom = 6;
-    const availableH = areaHeight - padBottom;
-    // 5 行 (工具栏 + 3 字母行 + 底部功能栏) + 4 个行间距 (gapSize)
-    if (availableH < 100) return;
-    const newKeyH = Math.floor(availableH / 5.4);
-    if (newKeyH < 20) return;
-    this.keyHeight = newKeyH;
-    this.gapSize = Math.max(2, Math.floor(newKeyH * 0.1));
-    this.radiusSize = Math.max(3, Math.floor(newKeyH * 0.13));
-    this.bubbleW = newKeyH;
-    this.bubbleH = newKeyH;
-    this.bubbleTwoW = Math.floor(newKeyH * 96 / 52);
-    this.bubbleTwoH = newKeyH;
-    this.bubbleGapSize = Math.max(3, Math.floor(newKeyH * 6 / 52));
-    this.bubbleRadius = Math.floor(newKeyH * 10 / 52);
+    // 同高度重复回调 / 亚像素抖动直接忽略，根治"同一面板两种键高"
+    if (Math.abs(areaHeight - this.lastAppliedHeight) <= 2) {
+      return;
+    }
+    const h = Math.floor(areaHeight);
+    const pair = computeMetricsPair(h, this.layoutOptions);
+    if (!pair) {
+      return;
+    }
+    this.lastAppliedHeight = areaHeight;
+    const main = pair.main;
+    const symbol = pair.symbol;
+    if (main.keyHeight === this.keyHeight && main.gapSize === this.gapSize &&
+        main.bottomPadding === this.bottomPadding && symbol.gapSize === this.symGapSize &&
+        symbol.bottomPadding === this.symBottomPadding) {
+      return; // 尺寸未变，避免无谓的 @State 写入触发重渲染
+    }
+    // 键高全局唯一：主/数字/符号/工具栏/底栏共用
+    this.keyHeight = main.keyHeight;
+    this.gapSize = main.gapSize;
+    this.radiusSize = main.radiusSize;
+    this.bottomPadding = main.bottomPadding;
+    // 符号键盘间隙/底部留白按自己的 spec 预算独立求解（键高与主键盘严格一致）
+    this.symGapSize = symbol.gapSize;
+    this.symBottomPadding = symbol.bottomPadding;
+    // 字号/气泡（随主键高；符号与主键高差 ≤1px，共用无感）
+    this.keyFont = main.keyFont;
+    this.subFont = main.subFont;
+    this.funcFont = main.funcFont;
+    this.barFont = main.barFont;
+    this.toolbarBtnH = main.toolbarBtnH;
+    this.toolbarIcon = main.toolbarIcon;
+    this.toolbarText = main.toolbarText;
+    this.bubbleW = main.bubbleW;
+    this.bubbleH = main.bubbleH;
+    this.bubbleTwoW = main.bubbleTwoW;
+    this.bubbleTwoH = main.bubbleTwoH;
+    this.bubbleGapSize = main.bubbleGapSize;
+    this.bubbleRadius = main.bubbleRadius;
   }
 
   build() {
@@ -383,17 +429,18 @@ struct KeyboardPage {
       } else {
       Column() {
         // Row Q
-        Row() {
+        KeyRow({ gap: this.gapSize, hPad: this.gapSize }) {
           ForEach(ROW_Q, (key: KeyDef) => {
             Button() {
               Column() {
-                Text(this.getKeyLabel(key)).fontSize(20).fontColor($r('app.color.color_key_text')).fontWeight(FontWeight.Medium).fontFamily('THFeon')
-                Text(this.getSubDisplay(key)).fontSize(10).fontColor($r('app.color.color_key_text_sub')).margin({ top: 1 }).fontFamily('THFeon')
+                Text(this.getKeyLabel(key)).fontSize(this.keyFont).fontColor($r('app.color.color_key_text')).fontWeight(FontWeight.Medium).fontFamily('THFeon')
+                Text(this.getSubDisplay(key)).fontSize(this.subFont).fontColor($r('app.color.color_key_text_sub')).margin({ top: 1 }).fontFamily('THFeon')
               }
               .justifyContent(FlexAlign.Center).alignItems(HorizontalAlign.Center)
             }
             .layoutWeight(key.width).height(this.keyHeight)
-            .backgroundColor($r('app.color.color_bg_card')).borderRadius(this.radiusSize).margin(this.gapSize / 2)
+            .backgroundColor($r('app.color.color_bg_card')).borderRadius(this.radiusSize).margin({ left: this.gapSize / 2, right: this.gapSize / 2 })
+            .stateStyles({ pressed: { backgroundColor: '#e3e3e3' } })
             .responseRegion({ x: '-5%', y: '-5%', width: '110%', height: '110%' })
             .onTouch((event: TouchEvent) => {
               this.handleLetterTouch(key, event);
@@ -407,21 +454,21 @@ struct KeyboardPage {
             })
           })
         }
-        .width('100%').justifyContent(FlexAlign.Center).padding({ left: this.gapSize, right: this.gapSize })
 
         // Row A (indented 0.5 unit each side for alignment)
-        Row() {
+        KeyRow({ gap: this.gapSize, hPad: this.gapSize }) {
           Blank().layoutWeight(0.5)
           ForEach(ROW_A, (key: KeyDef) => {
             Button() {
               Column() {
-                Text(this.getKeyLabel(key)).fontSize(20).fontColor($r('app.color.color_key_text')).fontWeight(FontWeight.Medium).fontFamily('THFeon')
-                Text(this.getSubDisplay(key)).fontSize(10).fontColor($r('app.color.color_key_text_sub')).margin({ top: 1 }).fontFamily('THFeon')
+                Text(this.getKeyLabel(key)).fontSize(this.keyFont).fontColor($r('app.color.color_key_text')).fontWeight(FontWeight.Medium).fontFamily('THFeon')
+                Text(this.getSubDisplay(key)).fontSize(this.subFont).fontColor($r('app.color.color_key_text_sub')).margin({ top: 1 }).fontFamily('THFeon')
               }
               .justifyContent(FlexAlign.Center).alignItems(HorizontalAlign.Center)
             }
             .layoutWeight(key.width).height(this.keyHeight)
-            .backgroundColor($r('app.color.color_bg_card')).borderRadius(this.radiusSize).margin(this.gapSize / 2)
+            .backgroundColor($r('app.color.color_bg_card')).borderRadius(this.radiusSize).margin({ left: this.gapSize / 2, right: this.gapSize / 2 })
+            .stateStyles({ pressed: { backgroundColor: '#e3e3e3' } })
             .responseRegion({ x: '-5%', y: '-5%', width: '110%', height: '110%' })
             .onTouch((event: TouchEvent) => {
               this.handleLetterTouch(key, event);
@@ -436,25 +483,25 @@ struct KeyboardPage {
           })
           Blank().layoutWeight(0.5)
         }
-        .width('100%').justifyContent(FlexAlign.Center).padding({ left: this.gapSize, right: this.gapSize })
 
         // Row Z: Shift + letters + Backspace
-        Row() {
+        KeyRow({ gap: this.gapSize, hPad: this.gapSize }) {
           ForEach(ROW_Z, (key: KeyDef) => {
             Button() {
               if (key.isFunc) {
-                Text(this.getFuncKeyLabel(key)).fontSize(18).fontColor(this.getFuncKeyColor(key)).fontFamily('THFeon')
+                Text(this.getFuncKeyLabel(key)).fontSize(this.funcFont).fontColor(this.getFuncKeyColor(key)).fontFamily('THFeon')
               } else {
                 Column() {
-                  Text(this.getKeyLabel(key)).fontSize(20).fontColor($r('app.color.color_key_text')).fontWeight(FontWeight.Medium).fontFamily('THFeon')
-                  Text(this.getSubDisplay(key)).fontSize(10).fontColor($r('app.color.color_key_text_sub')).margin({ top: 1 }).fontFamily('THFeon')
+                  Text(this.getKeyLabel(key)).fontSize(this.keyFont).fontColor($r('app.color.color_key_text')).fontWeight(FontWeight.Medium).fontFamily('THFeon')
+                  Text(this.getSubDisplay(key)).fontSize(this.subFont).fontColor($r('app.color.color_key_text_sub')).margin({ top: 1 }).fontFamily('THFeon')
                 }
                 .justifyContent(FlexAlign.Center).alignItems(HorizontalAlign.Center)
               }
             }
             .layoutWeight(key.width).height(this.keyHeight)
             .backgroundColor(this.getFuncKeyBg(key))
-            .borderRadius(this.radiusSize).margin(this.gapSize / 2)
+            .stateStyles({ pressed: { backgroundColor: '#cfcfcf' } })
+            .borderRadius(this.radiusSize).margin({ left: this.gapSize / 2, right: this.gapSize / 2 })
             .responseRegion({ x: '-5%', y: '-5%', width: '110%', height: '110%' })
             .onTouch((event: TouchEvent) => {
               if (key.label === '⌫') {
@@ -487,13 +534,13 @@ struct KeyboardPage {
             })
           })
         }
-        .width('100%').justifyContent(FlexAlign.Center).padding({ left: this.gapSize, right: this.gapSize })
 
         // Bottom function bar (10-unit grid aligned with letter rows)
-        Row() {
+        KeyRow({ gap: this.gapSize, hPad: this.gapSize }) {
           Button('?123')
-            .layoutWeight(1.5).height(this.keyHeight).fontSize(12).padding(0)
-            .fontColor($r('app.color.color_key_text_func')).backgroundColor($r('app.color.color_bg_key_bar')).borderRadius(this.radiusSize).margin(this.gapSize / 2)
+            .layoutWeight(1.5).height(this.keyHeight).fontSize(this.barFont).padding(0)
+            .fontColor($r('app.color.color_key_text_func')).backgroundColor($r('app.color.color_bg_key_bar')).borderRadius(this.radiusSize).margin({ left: this.gapSize / 2, right: this.gapSize / 2 })
+            .stateStyles({ pressed: { backgroundColor: '#c8c8c8' } })
             .responseRegion({ x: '-5%', y: '-5%', width: '110%', height: '110%' })
             .onClick(() => {
               this.playHaptic();
@@ -503,13 +550,14 @@ struct KeyboardPage {
 
           Button() {
             Column() {
-              Text('颜').fontSize(10).fontColor($r('app.color.color_key_text_sub'))
-              Text(this.getCommaDisplay()).fontSize(18).fontColor($r('app.color.color_key_text_func'))
+              Text('颜').fontSize(this.subFont).fontColor($r('app.color.color_key_text_sub'))
+              Text(this.getCommaDisplay()).fontSize(this.funcFont).fontColor($r('app.color.color_key_text_func'))
             }
             .justifyContent(FlexAlign.Center).alignItems(HorizontalAlign.Center)
           }
           .layoutWeight(1).height(this.keyHeight).padding(0)
-          .backgroundColor($r('app.color.color_bg_key_bar')).borderRadius(this.radiusSize).margin(this.gapSize / 2)
+          .backgroundColor($r('app.color.color_bg_key_bar')).borderRadius(this.radiusSize).margin({ left: this.gapSize / 2, right: this.gapSize / 2 })
+          .stateStyles({ pressed: { backgroundColor: '#c8c8c8' } })
           .responseRegion({ x: '-5%', y: '-5%', width: '110%', height: '110%' })
           .onTouch((event: TouchEvent) => {
             this.handlePunctTouch(this.getCommaDisplay(), event, () => {
@@ -535,10 +583,11 @@ struct KeyboardPage {
 
           Button() {
             Text(this.englishMode ? '中' : 'En')
-              .fontSize(13).fontColor($r('app.color.color_key_text_func'))
+              .fontSize(this.barFont).fontColor($r('app.color.color_key_text_func'))
           }
           .layoutWeight(1).height(this.keyHeight).padding(0)
-          .backgroundColor($r('app.color.color_bg_key_bar')).borderRadius(this.radiusSize).margin(this.gapSize / 2)
+          .backgroundColor($r('app.color.color_bg_key_bar')).borderRadius(this.radiusSize).margin({ left: this.gapSize / 2, right: this.gapSize / 2 })
+          .stateStyles({ pressed: { backgroundColor: '#c8c8c8' } })
           .responseRegion({ x: '-5%', y: '-5%', width: '110%', height: '110%' })
           .onClick(() => {
             this.playHaptic();
@@ -556,9 +605,10 @@ struct KeyboardPage {
 
           // Space aligned with cvbn (4 units, offset 3.5-7.5)
           Button(this.getSpaceDisplay())
-            .layoutWeight(4).height(this.keyHeight).fontSize(13).fontWeight(FontWeight.Medium).padding(0)
+            .layoutWeight(4).height(this.keyHeight).fontSize(this.barFont).fontWeight(FontWeight.Medium).padding(0)
             .fontColor($r('app.color.color_text_primary'))
-            .backgroundColor($r('app.color.color_bg_card')).borderRadius(this.radiusSize).margin(this.gapSize / 2)
+            .backgroundColor($r('app.color.color_bg_card')).borderRadius(this.radiusSize).margin({ left: this.gapSize / 2, right: this.gapSize / 2 })
+            .stateStyles({ pressed: { backgroundColor: '#e3e3e3' } })
             .responseRegion({ x: '-5%', y: '-5%', width: '110%', height: '110%' })
             .onTouch((event: TouchEvent) => {
               if (event.type === TouchType.Down) { this.playHaptic(); }
@@ -569,10 +619,11 @@ struct KeyboardPage {
             })
 
           Button() {
-            Text(this.getPeriodDisplay()).fontSize(20).fontColor($r('app.color.color_key_text_func'))
+            Text(this.getPeriodDisplay()).fontSize(this.keyFont).fontColor($r('app.color.color_key_text_func'))
           }
           .layoutWeight(1).height(this.keyHeight).padding(0)
-          .backgroundColor($r('app.color.color_bg_key_bar')).borderRadius(this.radiusSize).margin(this.gapSize / 2)
+          .backgroundColor($r('app.color.color_bg_key_bar')).borderRadius(this.radiusSize).margin({ left: this.gapSize / 2, right: this.gapSize / 2 })
+          .stateStyles({ pressed: { backgroundColor: '#c8c8c8' } })
           .responseRegion({ x: '-5%', y: '-5%', width: '110%', height: '110%' })
           .onTouch((event: TouchEvent) => {
             this.handlePunctTouch(this.getPeriodDisplay(), event, () => {
@@ -590,8 +641,9 @@ struct KeyboardPage {
           })
 
           Button('⏎')
-            .layoutWeight(1.5).height(this.keyHeight).fontSize(18).padding(0)
-            .fontColor($r('app.color.color_text_on_accent')).backgroundColor($r('app.color.color_accent')).borderRadius(this.radiusSize).margin(this.gapSize / 2)
+            .layoutWeight(1.5).height(this.keyHeight).fontSize(this.funcFont).padding(0)
+            .fontColor($r('app.color.color_text_on_accent')).backgroundColor($r('app.color.color_accent')).borderRadius(this.radiusSize).margin({ left: this.gapSize / 2, right: this.gapSize / 2 })
+            .stateStyles({ pressed: { backgroundColor: '#3a73ae' } })
             .responseRegion({ x: '-5%', y: '-5%', width: '110%', height: '110%' })
             .onTouch((event: TouchEvent) => {
               if (event.type === TouchType.Down) { this.playHaptic(); }
@@ -601,10 +653,9 @@ struct KeyboardPage {
               else inputReturn();
             })
         }
-        .width('100%').justifyContent(FlexAlign.Center).padding({ left: this.gapSize, right: this.gapSize })
       }
       .width('100%')
-      .padding({ left: 2, right: 2, bottom: 6 })
+      .padding({ left: 2, right: 2, bottom: this.bottomPadding })
       }
     }
       .width('100%').height('100%')
@@ -698,7 +749,7 @@ struct KeyboardPage {
       Blank()
 
       Button('↓')
-        .width(44).height(36).fontSize(18).padding(0)
+        .width(this.toolbarBtnH + 8).height(this.toolbarBtnH).fontSize(this.toolbarIcon).padding(0)
         .fontColor($r('app.color.color_text_secondary')).backgroundColor(Color.Transparent)
         .onClick(() => { hideKeyboard(); })
     }
@@ -735,23 +786,23 @@ struct KeyboardPage {
       .padding(0)
 
       Row() {
-        Button('撤').fontSize(15).fontColor($r('app.color.color_text_secondary'))
-          .layoutWeight(1).height(36).backgroundColor(Color.Transparent)
+        Button('撤').fontSize(this.toolbarText).fontColor($r('app.color.color_text_secondary'))
+          .layoutWeight(1).height(this.toolbarBtnH).backgroundColor(Color.Transparent)
           .borderRadius(4).padding(0)
           .onClick(() => { this.playHaptic(); })
 
-        Button('重').fontSize(15).fontColor($r('app.color.color_text_secondary'))
-          .layoutWeight(1).height(36).backgroundColor(Color.Transparent)
+        Button('重').fontSize(this.toolbarText).fontColor($r('app.color.color_text_secondary'))
+          .layoutWeight(1).height(this.toolbarBtnH).backgroundColor(Color.Transparent)
           .borderRadius(4).padding(0)
           .onClick(() => { this.playHaptic(); })
 
-        Button('介').fontSize(15).fontColor($r('app.color.color_text_secondary'))
-          .layoutWeight(1).height(36).backgroundColor(Color.Transparent)
+        Button('介').fontSize(this.toolbarText).fontColor($r('app.color.color_text_secondary'))
+          .layoutWeight(1).height(this.toolbarBtnH).backgroundColor(Color.Transparent)
           .borderRadius(4).padding(0)
           .onClick(() => { this.playHaptic(); })
 
-        Button('粘').fontSize(15).fontColor($r('app.color.color_text_secondary'))
-          .layoutWeight(1).height(36).backgroundColor(Color.Transparent)
+        Button('粘').fontSize(this.toolbarText).fontColor($r('app.color.color_text_secondary'))
+          .layoutWeight(1).height(this.toolbarBtnH).backgroundColor(Color.Transparent)
           .borderRadius(4).padding(0)
           .onClick(() => {
             this.playHaptic();
@@ -760,8 +811,8 @@ struct KeyboardPage {
             });
           })
 
-        Button('余').fontSize(15).fontColor($r('app.color.color_text_secondary'))
-          .layoutWeight(1).height(36).backgroundColor(Color.Transparent)
+        Button('余').fontSize(this.toolbarText).fontColor($r('app.color.color_text_secondary'))
+          .layoutWeight(1).height(this.toolbarBtnH).backgroundColor(Color.Transparent)
           .borderRadius(4).padding(0)
           .onClick(() => {
             this.playHaptic();
@@ -777,7 +828,7 @@ struct KeyboardPage {
       })
 
       Button('↓')
-        .width(44).height(36).fontSize(18).padding(0)
+        .width(this.toolbarBtnH + 8).height(this.toolbarBtnH).fontSize(this.toolbarIcon).padding(0)
         .fontColor($r('app.color.color_text_secondary')).backgroundColor(Color.Transparent)
         .onClick(() => {
           this.getUIContext().animateTo({ duration: 250, curve: Curve.EaseOut }, () => {
@@ -798,7 +849,7 @@ struct KeyboardPage {
     Row() {
       if (this.codeBuffer.length > 0) {
         Text(this.codeBuffer)
-          .fontSize(16).fontColor($r('app.color.color_accent')).fontWeight(FontWeight.Medium)
+          .fontSize(this.toolbarText + 1).fontColor($r('app.color.color_accent')).fontWeight(FontWeight.Medium)
           .decoration({ type: TextDecorationType.Underline, color: $r('app.color.color_accent') })
           .width(90).padding({ left: 6, right: 2 })
         Text('│')
@@ -811,9 +862,9 @@ struct KeyboardPage {
         Row() {
           ForEach(this.candidates, (ch: string, idx: number) => {
             Text(this.getCandidateSelectLabel(idx))
-              .fontSize(11).fontColor($r('app.color.color_text_light')).margin({ right: 1 })
+              .fontSize(this.subFont).fontColor($r('app.color.color_text_light')).margin({ right: 1 })
             Text(ch)
-              .fontSize(20).fontColor($r('app.color.color_candidate_text'))
+              .fontSize(this.keyFont).fontColor($r('app.color.color_candidate_text'))
               .fontFamily('THFeon')
               .padding({ left: 4, right: 10, top: 3, bottom: 3 })
               .onTouch((event: TouchEvent) => {
@@ -828,7 +879,7 @@ struct KeyboardPage {
       .scrollBar(BarState.Off)
 
       Button('↓')
-        .width(44).height(36).fontSize(18).padding(0)
+        .width(this.toolbarBtnH + 8).height(this.toolbarBtnH).fontSize(this.toolbarIcon).padding(0)
         .fontColor($r('app.color.color_text_secondary')).backgroundColor(Color.Transparent)
         .onClick(() => { hideKeyboard(); })
     }
@@ -842,7 +893,7 @@ struct KeyboardPage {
   buildClipboardLayer() {
     Row() {
       Button('←')
-        .width(40).height(36).fontSize(20).padding(0)
+        .width(this.toolbarBtnH + 12).height(this.toolbarBtnH).fontSize(this.toolbarIcon + 2).padding(0)
         .fontColor($r('app.color.color_text_secondary')).backgroundColor(Color.Transparent)
         .onClick(() => {
           this.getUIContext().animateTo({ duration: 200 }, () => {
@@ -851,7 +902,7 @@ struct KeyboardPage {
         })
 
       Button('清空')
-        .layoutWeight(1).height(32).fontSize(13)
+        .layoutWeight(1).height(this.toolbarBtnH - 4).fontSize(13)
         .fontColor($r('app.color.color_text_secondary')).backgroundColor(Color.Transparent)
         .borderRadius(5)
         .onClick(() => {
@@ -860,7 +911,7 @@ struct KeyboardPage {
         })
 
       Button('↓')
-        .width(40).height(36).fontSize(18).padding(0)
+        .width(this.toolbarBtnH + 8).height(this.toolbarBtnH).fontSize(this.toolbarIcon).padding(0)
         .fontColor($r('app.color.color_text_secondary')).backgroundColor(Color.Transparent)
         .onClick(() => { hideKeyboard(); })
     }
@@ -869,40 +920,34 @@ struct KeyboardPage {
     .alignItems(VerticalAlign.Center)
   }
 
-  // ========== 输入框默认收起位置: 粘贴板新内容预览 (顶替工具栏那一行) ==========
-  // 行内布局: [📋 预览文字(点击上屏缓存)] [PasteButton(读取并上屏系统当前最新内容)] [×(关闭)]
-  // 三个入口都走 dismissClipboardPreview，一次性：取消或上屏后本行立即消失，下一条新复制才再次出现
+  // ========== 输入框默认收起位置: 粘贴板新内容一键粘贴行 (顶替工具栏那一行) ==========
+  // 不要内容预览（缓存滞后、预上屏两步确认均被真机否决）：就是一个好按的"粘贴"键，
+  // 单击经 10s 临时授权读系统当前真实剪贴板直接上屏，一步到位；× 关闭本行一次性提示。
+  // 必须是 PasteButton 安全控件：普通组件的点击拿不到剪贴板读取授权。
   @Builder
   buildClipboardPreviewInline() {
     Row() {
-      Text('📋  ' + this.getClipboardPreviewText())
-        .layoutWeight(1)
-        .fontSize(15)
-        .fontColor($r('app.color.color_text_secondary'))
-        .maxLines(1)
-        .textOverflow({ overflow: TextOverflow.Ellipsis })
-        .padding({ left: 12, right: 4 })
-        .height('100%')
-        .onClick(() => { this.clickClipboardPreview(); })
-
-      // 鸿蒙多端粘贴板共享：系统当前最新内容（可能与本地缓存不同步）只能由用户主动点击
-      // PasteButton 走 10s 临时授权才能读出。安全控件不支持 margin，间距用外层 Row 留 padding
-      PasteButton({ icon: PasteIconStyle.LINES })
-        .height(28)
-        .width(32)
-        .fontSize(16)
-        .fontColor($r('app.color.color_text_on_accent'))
-        .backgroundColor($r('app.color.color_accent'))
-        .borderRadius(14)
-        .padding(0)
-        .onClick((event: ClickEvent, result: PasteButtonOnClickResult) => {
-          this.handlePreviewPasteButtonResult(result);
-        })
+      // 安全控件不支持 layoutWeight，用外层普通 Row 吃权重、PasteButton 内填 100%
+      Row() {
+        PasteButton({ icon: PasteIconStyle.LINES, text: PasteDescription.PASTE, buttonType: ButtonType.Capsule })
+          .width('100%')
+          .height(this.toolbarBtnH)
+          .fontSize(this.toolbarText)
+          .fontColor($r('app.color.color_text_on_accent'))
+          .backgroundColor($r('app.color.color_accent'))
+          .borderRadius(this.toolbarBtnH / 2)
+          .padding(0)
+          .onClick((event: ClickEvent, result: PasteButtonOnClickResult) => {
+            this.handlePreviewPasteButtonResult(result);
+          })
+      }
+      .layoutWeight(1)
+      .padding({ right: 6 })
 
       Text('×')
         .fontSize(22)
         .fontColor($r('app.color.color_text_tertiary'))
-        .width(40)
+        .width(this.toolbarBtnH + 4)
         .height('100%')
         .textAlign(TextAlign.Center)
         .onClick(() => {
@@ -913,6 +958,7 @@ struct KeyboardPage {
     .width('100%').height(this.keyHeight)
     .backgroundColor($r('app.color.color_bg_toolbar'))
     .alignItems(VerticalAlign.Center)
+    .padding({ left: 12, right: 6 })
   }
 
   // ========== 工具栏层: 符号面板 — 8 个分类图标（与参考布局一致，无返回/收起键） ==========
@@ -922,8 +968,8 @@ struct KeyboardPage {
       ForEach(SYMBOL_KEYBOARD, (category: SymbolCategory, idx: number) => {
         Button(category.name)
           .layoutWeight(1)
-          .height(36)
-          .fontSize(idx === 0 ? 18 : 15)
+          .height(this.toolbarBtnH)
+          .fontSize(idx === 0 ? this.keyFont : this.toolbarText)
           .fontWeight(this.symbolCategoryIndex === idx ? FontWeight.Bold : FontWeight.Regular)
           .padding(0)
           .fontColor(this.symbolCategoryIndex === idx ?
@@ -945,18 +991,18 @@ struct KeyboardPage {
   buildEnglishLayer() {
     Row() {
       Text('EN')
-        .fontSize(11).fontColor($r('app.color.color_text_on_accent'))
+        .fontSize(this.subFont).fontColor($r('app.color.color_text_on_accent'))
         .backgroundColor($r('app.color.color_accent')).borderRadius(3)
         .padding({ left: 6, right: 6, top: 2, bottom: 2 })
 
       Text('English')
-        .fontSize(15).fontColor($r('app.color.color_text_tertiary'))
+        .fontSize(this.toolbarText).fontColor($r('app.color.color_text_tertiary'))
         .padding({ left: 6 })
 
       Blank()
 
       Button('↓')
-        .width(44).height(36).fontSize(18).padding(0)
+        .width(this.toolbarBtnH + 8).height(this.toolbarBtnH).fontSize(this.toolbarIcon).padding(0)
         .fontColor($r('app.color.color_text_secondary')).backgroundColor(Color.Transparent)
         .onClick(() => { hideKeyboard(); })
     }
@@ -970,33 +1016,33 @@ struct KeyboardPage {
   buildModeMenuLayer() {
     Row() {
       Button('←')
-        .width(48).height('100%').fontSize(20).padding(0)
+        .width(this.toolbarBtnH + 12).height(this.toolbarBtnH).fontSize(this.toolbarIcon + 2).padding(0)
         .fontColor($r('app.color.color_text_secondary')).backgroundColor(Color.Transparent)
         .onClick(() => { this.showModeMenu = false; })
 
       Button('虎单')
-        .fontSize(13)
+        .fontSize(this.barFont)
         .fontColor(this.currentMode === 'tiger' ? $r('app.color.color_text_on_accent') : $r('app.color.color_text_secondary'))
         .backgroundColor(this.currentMode === 'tiger' ? $r('app.color.color_accent') : Color.Transparent)
-        .borderRadius(6).height(36).layoutWeight(1)
+        .borderRadius(6).height(this.toolbarBtnH).layoutWeight(1)
         .onClick(() => { useTigerTable(); this.currentMode = 'tiger'; inputClear(); this.showModeMenu = false; })
 
       Button('虎词')
-        .fontSize(13)
+        .fontSize(this.barFont)
         .fontColor(this.currentMode === 'tigress' ? $r('app.color.color_text_on_accent') : $r('app.color.color_text_secondary'))
         .backgroundColor(this.currentMode === 'tigress' ? $r('app.color.color_accent') : Color.Transparent)
-        .borderRadius(6).height(36).layoutWeight(1)
+        .borderRadius(6).height(this.toolbarBtnH).layoutWeight(1)
         .onClick(() => { useTigressTable(); this.currentMode = 'tigress'; inputClear(); this.showModeMenu = false; })
 
       Button('拼音')
-        .fontSize(13)
+        .fontSize(this.barFont)
         .fontColor(this.currentMode === 'pinyin' ? $r('app.color.color_text_on_accent') : $r('app.color.color_text_secondary'))
         .backgroundColor(this.currentMode === 'pinyin' ? $r('app.color.color_accent') : Color.Transparent)
-        .borderRadius(6).height(36).layoutWeight(1)
+        .borderRadius(6).height(this.toolbarBtnH).layoutWeight(1)
         .onClick(() => { usePinyinTable(); this.currentMode = 'pinyin'; inputClear(); this.showModeMenu = false; })
 
       Button('↓')
-        .width(44).height(36).fontSize(18).padding(0)
+        .width(this.toolbarBtnH + 8).height(this.toolbarBtnH).fontSize(this.toolbarIcon).padding(0)
         .fontColor($r('app.color.color_text_secondary')).backgroundColor(Color.Transparent)
         .onClick(() => { hideKeyboard(); })
     }
@@ -1012,7 +1058,7 @@ struct KeyboardPage {
       // 最新一条包含短信验证码时提供一键填入（应用内置 IME 无短信读取权限，走剪贴板识别）
       if (this.getLatestVerifyCode().length > 0) {
         Button(`验证码 ${this.getLatestVerifyCode()} · 点击填入`)
-          .width('100%').height(40)
+          .width('100%').height(this.toolbarBtnH + 4)
           .fontSize(14)
           .fontColor($r('app.color.color_text_on_accent'))
           .backgroundColor($r('app.color.color_accent'))
@@ -1054,7 +1100,7 @@ struct KeyboardPage {
                   .padding({ right: 8 })
 
                 Button('×')
-                  .width(28).height(28).padding(0)
+                  .width(this.toolbarBtnH - 8).height(this.toolbarBtnH - 8).padding(0)
                   .fontSize(18).fontColor($r('app.color.color_text_tertiary'))
                   .backgroundColor(Color.Transparent)
                   .onClick(() => {
@@ -1087,7 +1133,7 @@ struct KeyboardPage {
       }
     }
     .width('100%')
-    .padding({ left: 2, right: 2, bottom: 6 })
+    .padding({ left: 2, right: 2, bottom: this.bottomPadding })
   }
 
   /** 最新一条粘贴记录中识别出的短信验证码（无则返回空串） */
@@ -1103,38 +1149,202 @@ struct KeyboardPage {
     return text.replace(/\r\n|\r|\n/g, ' ');
   }
 
+  // ========== 面板底栏（符号/数字共用）：数据驱动，键高与主键盘严格一致 ==========
+  /** 符号面板底栏键位（ABC | , | 12/34 | 空格 | . | 回车） */
+  private symbolBarKeys(): BarKeyDef[] {
+    return [
+      {
+        label: 'ABC', weight: 1.5, kind: 'bar',
+        onTap: () => {
+          this.playHaptic();
+          this.toolbarLayer = this.englishMode ? ToolbarLayer.ENGLISH : ToolbarLayer.COLLAPSED;
+        }
+      },
+      {
+        label: ',', weight: 1, kind: 'bar',
+        onTap: () => {
+          inputDirectText(',');
+          this.playHaptic();
+        }
+      },
+      {
+        label: '12\n34', weight: 1, kind: 'bar',
+        onTap: () => {
+          this.playHaptic();
+          this.toolbarLayer = ToolbarLayer.NUMPAD;
+        }
+      },
+      {
+        label: '', weight: 4, kind: 'card',
+        onTap: () => {
+          this.keepPanelLayer(() => {
+            if (this.englishMode) inputEnglishSpace();
+            else inputSpaceOrCommit();
+          }, ToolbarLayer.SYMBOL);
+          this.playHaptic();
+        }
+      },
+      {
+        label: '.', weight: 1, kind: 'bar',
+        onTap: () => {
+          inputDirectText('.');
+          this.playHaptic();
+        }
+      },
+      {
+        label: '⏎', weight: 1.5, kind: 'accent',
+        onTap: () => {
+          this.playHaptic();
+          this.keepPanelLayer(() => {
+            if (this.englishMode) inputEnglishReturn();
+            else inputReturn();
+          }, ToolbarLayer.SYMBOL);
+        }
+      }
+    ];
+  }
+
+  /** 数字面板底栏键位（ABC | , | !?# | 0 | = | . | 回车） */
+  private numpadBarKeys(): BarKeyDef[] {
+    return [
+      {
+        label: 'ABC', weight: 1.5, kind: 'bar',
+        onTap: () => {
+          this.playHaptic();
+          this.toolbarLayer = this.englishMode ? ToolbarLayer.ENGLISH : ToolbarLayer.COLLAPSED;
+        }
+      },
+      {
+        label: ',', weight: 1, kind: 'bar',
+        onTap: () => {
+          inputDirectText(',');
+          this.playHaptic();
+        }
+      },
+      {
+        label: '!?#', weight: 1, kind: 'bar',
+        onTap: () => {
+          this.playHaptic();
+          this.toolbarLayer = ToolbarLayer.SYMBOL;
+        }
+      },
+      {
+        label: '0', weight: 1.3, kind: 'card', digit: true,
+        onTap: () => {
+          inputDirectText('0');
+          this.playHaptic();
+        }
+      },
+      {
+        label: '=', weight: 1, kind: 'bar',
+        onTap: () => {
+          inputDirectText('=');
+          this.playHaptic();
+        }
+      },
+      {
+        label: '.', weight: 1, kind: 'bar',
+        onTap: () => {
+          inputDirectText('.');
+          this.playHaptic();
+        }
+      },
+      {
+        label: '⏎', weight: 1.5, kind: 'accent',
+        onTap: () => {
+          this.playHaptic();
+          this.keepPanelLayer(() => {
+            if (this.englishMode) inputEnglishReturn();
+            else inputReturn();
+          }, ToolbarLayer.NUMPAD);
+        }
+      }
+    ];
+  }
+
+  /** 符号面板底栏间隙用符号预算的行距，其余面板（数字/主键盘）用主预算（Builder 内经 this 读 @State，可追踪） */
+  private bottomBarGap(): number {
+    return this.toolbarLayer === ToolbarLayer.SYMBOL ? this.symGapSize : this.gapSize;
+  }
+
+  /** 面板底栏（符号/数字共用）：数据驱动，键高与主键盘严格一致 */
+  @Builder
+  panelBottomBar(keys: BarKeyDef[]) {
+    KeyRow({ gap: this.bottomBarGap(), hPad: 6 }) {
+      ForEach(keys, (k: BarKeyDef) => {
+        this.barKeyButton(k)
+      }, (k: BarKeyDef, idx: number) => `${idx}_${k.label}_${k.kind}`)
+    }
+  }
+
+  @Builder
+  barKeyButton(k: BarKeyDef) {
+    Button() {
+      if (k.label.indexOf('\n') >= 0) {
+        Column() {
+          ForEach(k.label.split('\n'), (line: string) => {
+            Text(line).fontSize(this.barFont).fontColor(
+              k.kind === 'accent' ? $r('app.color.color_text_on_accent') : $r('app.color.color_key_text_func'))
+          }, (line: string, i: number) => `${i}`)
+        }
+        .justifyContent(FlexAlign.Center).alignItems(HorizontalAlign.Center)
+      } else {
+        Text(k.label).fontSize(k.digit ? Math.floor(this.keyHeight * 0.5) : this.funcFont).fontColor(
+          k.kind === 'card' ? $r('app.color.color_key_text') :
+          k.kind === 'accent' ? $r('app.color.color_text_on_accent') : $r('app.color.color_key_text_func'))
+      }
+    }
+    .layoutWeight(k.weight).height(this.keyHeight).padding(0)
+    .backgroundColor(k.kind === 'card' ? $r('app.color.color_bg_card') :
+      k.kind === 'accent' ? $r('app.color.color_accent') : $r('app.color.color_bg_key_bar'))
+    .borderRadius(this.radiusSize).margin({ left: this.bottomBarGap() / 2, right: this.bottomBarGap() / 2 })
+    .stateStyles({ pressed: { backgroundColor: k.kind === 'card' ? '#e3e3e3' : k.kind === 'accent' ? '#3a73ae' : '#c8c8c8' } })
+    .onTouch((event: TouchEvent) => {
+      if (event.type === TouchType.Down) { this.playHaptic(); }
+    })
+    .onClick(() => { k.onTap(); })
+  }
+
   // ========== 键盘面板: 符号选择（10 列网格 + 分页进度条 + 底栏，布局对齐参考截图） ==========
   @Builder
   buildSymbolPanel() {
     Column() {
-      // 符号键区: 3 行普通 Row（与主键盘字母行同写法），整区左右滑动翻页
+      // 符号键区: 3 行经 KeyRow（行距唯一产生点），整区左右滑动翻页
       Column() {
-        Row() {
+        KeyRow({ gap: this.symGapSize, hPad: 0 }) {
           ForEach(this.getSymbolRow(0), (item: string, idx: number) => {
-            this.symbolKeyButton(item)
+            this.panelKeyButton(item, 1, false, false, () => {
+              inputDirectText(item);
+              this.playHaptic();
+            })
           }, (item: string, idx: number) => `${item}_${idx}`)
         }
-        .width('100%').justifyContent(FlexAlign.Center)
 
-        Row() {
+        KeyRow({ gap: this.symGapSize, hPad: 0 }) {
           ForEach(this.getSymbolRow(1), (item: string, idx: number) => {
-            this.symbolKeyButton(item)
+            this.panelKeyButton(item, 1, false, false, () => {
+              inputDirectText(item);
+              this.playHaptic();
+            })
           }, (item: string, idx: number) => `${item}_${idx}`)
         }
-        .width('100%').justifyContent(FlexAlign.Center)
 
         // 行3: 8 个符号键 + 占 2 份宽度的退格键
-        Row() {
+        KeyRow({ gap: this.symGapSize, hPad: 0 }) {
           ForEach(this.getSymbolRow(2), (item: string, idx: number) => {
-            this.symbolKeyButton(item)
+            this.panelKeyButton(item, 1, false, false, () => {
+              inputDirectText(item);
+              this.playHaptic();
+            })
           }, (item: string, idx: number) => `${item}_${idx}`)
           Button('⌫')
             .layoutWeight(2).height(this.keyHeight)
             .fontSize(18)
             .fontColor($r('app.color.color_key_text_func'))
             .backgroundColor($r('app.color.color_bg_key_func'))
+            .stateStyles({ pressed: { backgroundColor: '#cfcfcf' } })
             .borderRadius(this.radiusSize)
-            .margin(this.gapSize / 2)
+            .margin({ left: this.symGapSize / 2, right: this.symGapSize / 2 })
             .onClick(() => {
               this.playHaptic();
               this.keepPanelLayer(() => {
@@ -1143,10 +1353,9 @@ struct KeyboardPage {
               }, ToolbarLayer.SYMBOL);
             })
         }
-        .width('100%').justifyContent(FlexAlign.Center)
       }
       .width('100%')
-      .padding({ left: this.gapSize, right: this.gapSize, top: this.gapSize })
+      .padding({ left: this.symGapSize, right: this.symGapSize })
       .gesture(
         SwipeGesture({ direction: SwipeDirection.Horizontal })
           .onAction((event: GestureEvent) => {
@@ -1159,227 +1368,64 @@ struct KeyboardPage {
           })
       )
 
-      // 分页进度条（深色段 = 当前页，点按跳转）
-      Row({ space: 4 }) {
-        ForEach(this.getPageIndicatorArray(), (i: number) => {
-          Row()
-            .layoutWeight(1)
-            .height(3)
-            .borderRadius(2)
-            .backgroundColor(i === this.symbolPageIndex ?
-              $r('app.color.color_text_primary') : $r('app.color.color_separator'))
-            .onClick(() => {
-              this.symbolPageIndex = i;
-              this.playHaptic();
-            })
-        }, (i: number) => `${i}`)
+      // 分页进度条（深色段 = 当前页，点按跳转；extras=3 就是这条的净高，不加垂直 padding）
+      KeyRow({ gap: this.symGapSize, hPad: 8 }) {
+        Row({ space: 4 }) {
+          ForEach(this.getPageIndicatorArray(), (i: number) => {
+            Row()
+              .layoutWeight(1)
+              .height(3)
+              .borderRadius(2)
+              .backgroundColor(i === this.symbolPageIndex ?
+                $r('app.color.color_text_primary') : $r('app.color.color_separator'))
+              .onClick(() => {
+                this.symbolPageIndex = i;
+                this.playHaptic();
+              })
+          }, (i: number) => `${i}`)
+        }
+        .width('100%')
       }
-      .width('100%')
-      .padding({ left: 8, right: 8, top: 2, bottom: 4 })
 
       // 底栏: ABC | , | 12/34 | 空格 | . | 回车
-      Row() {
-        Button('ABC')
-          .layoutWeight(1.5).height(this.keyHeight).fontSize(13).padding(0)
-          .fontColor($r('app.color.color_key_text_func'))
-          .backgroundColor($r('app.color.color_bg_key_bar'))
-          .borderRadius(this.radiusSize)
-          .margin(this.gapSize / 2)
-          .onClick(() => {
-            this.playHaptic();
-            this.toolbarLayer = this.englishMode ? ToolbarLayer.ENGLISH : ToolbarLayer.COLLAPSED;
-          })
-
-        Button(',')
-          .layoutWeight(1).height(this.keyHeight).fontSize(16).padding(0)
-          .fontColor($r('app.color.color_key_text_func'))
-          .backgroundColor($r('app.color.color_bg_key_bar'))
-          .borderRadius(this.radiusSize)
-          .margin(this.gapSize / 2)
-          .onClick(() => {
-            inputDirectText(',');
-            this.playHaptic();
-          })
-
-        Button() {
-          Column() {
-            Text('12').fontSize(11).fontColor($r('app.color.color_key_text_func'))
-            Text('34').fontSize(11).fontColor($r('app.color.color_key_text_func'))
-          }
-          .justifyContent(FlexAlign.Center).alignItems(HorizontalAlign.Center)
-        }
-        .layoutWeight(1).height(this.keyHeight).padding(0)
-        .backgroundColor($r('app.color.color_bg_key_bar'))
-        .borderRadius(this.radiusSize)
-        .margin(this.gapSize / 2)
-        .onClick(() => {
-          this.playHaptic();
-          this.toolbarLayer = ToolbarLayer.NUMPAD;
-        })
-
-        Button()
-          .layoutWeight(4).height(this.keyHeight).padding(0)
-          .backgroundColor($r('app.color.color_bg_card'))
-          .borderRadius(this.radiusSize)
-          .margin(this.gapSize / 2)
-          .onClick(() => {
-            this.keepPanelLayer(() => {
-              if (this.englishMode) inputEnglishSpace();
-              else inputSpaceOrCommit();
-            }, ToolbarLayer.SYMBOL);
-            this.playHaptic();
-          })
-
-        Button('.')
-          .layoutWeight(1).height(this.keyHeight).fontSize(16).padding(0)
-          .fontColor($r('app.color.color_key_text_func'))
-          .backgroundColor($r('app.color.color_bg_key_bar'))
-          .borderRadius(this.radiusSize)
-          .margin(this.gapSize / 2)
-          .onClick(() => {
-            inputDirectText('.');
-            this.playHaptic();
-          })
-
-        Button('⏎')
-          .layoutWeight(1.5).height(this.keyHeight).fontSize(18).padding(0)
-          .fontColor($r('app.color.color_text_on_accent'))
-          .backgroundColor($r('app.color.color_accent'))
-          .borderRadius(this.radiusSize)
-          .margin(this.gapSize / 2)
-          .onClick(() => {
-            this.playHaptic();
-            this.keepPanelLayer(() => {
-              if (this.englishMode) inputEnglishReturn();
-              else inputReturn();
-            }, ToolbarLayer.SYMBOL);
-          })
-      }
-      .width('100%')
-      .padding({ left: 6, right: 6, top: this.gapSize })
+      this.panelBottomBar(this.symbolBarKeys())
     }
     .width('100%')
-    .padding({ left: 2, right: 2, bottom: 6 })
+    .padding({ left: 2, right: 2, bottom: this.symBottomPadding })
   }
 
   // ========== 键盘面板: 竖向数字键盘（底栏 12/34 进入，保持状态直到按 ABC） ==========
   @Builder
   buildNumpadPanel() {
     Column() {
-      // 数字键区: 3 行 × 5 列普通 Row（与主键盘同写法）
+      // 数字键区: 3 行 × 5 列，经 KeyRow（行距唯一产生点）
       Column() {
-        Row() {
+        KeyRow({ gap: this.gapSize, hPad: 0 }) {
           ForEach(this.getNumpadRow(0), (item: string, idx: number) => {
             this.numpadKeyButton(item)
           }, (item: string, idx: number) => `${item}_${idx}`)
         }
-        .width('100%').justifyContent(FlexAlign.Center)
 
-        Row() {
+        KeyRow({ gap: this.gapSize, hPad: 0 }) {
           ForEach(this.getNumpadRow(1), (item: string, idx: number) => {
             this.numpadKeyButton(item)
           }, (item: string, idx: number) => `${item}_${idx}`)
         }
-        .width('100%').justifyContent(FlexAlign.Center)
 
-        Row() {
+        KeyRow({ gap: this.gapSize, hPad: 0 }) {
           ForEach(this.getNumpadRow(2), (item: string, idx: number) => {
             this.numpadKeyButton(item)
           }, (item: string, idx: number) => `${item}_${idx}`)
         }
-        .width('100%').justifyContent(FlexAlign.Center)
       }
       .width('100%')
-      .padding({ left: this.gapSize, right: this.gapSize, top: this.gapSize })
+      .padding({ left: this.gapSize, right: this.gapSize })
 
       // 底栏: ABC | , | !?# | 0 | = | . | 回车
-      Row() {
-        Button('ABC')
-          .layoutWeight(1.5).height(this.keyHeight).fontSize(13).padding(0)
-          .fontColor($r('app.color.color_key_text_func'))
-          .backgroundColor($r('app.color.color_bg_key_bar'))
-          .borderRadius(this.radiusSize)
-          .margin(this.gapSize / 2)
-          .onClick(() => {
-            this.playHaptic();
-            this.toolbarLayer = this.englishMode ? ToolbarLayer.ENGLISH : ToolbarLayer.COLLAPSED;
-          })
-
-        Button(',')
-          .layoutWeight(1).height(this.keyHeight).fontSize(16).padding(0)
-          .fontColor($r('app.color.color_key_text_func'))
-          .backgroundColor($r('app.color.color_bg_key_bar'))
-          .borderRadius(this.radiusSize)
-          .margin(this.gapSize / 2)
-          .onClick(() => {
-            inputDirectText(',');
-            this.playHaptic();
-          })
-
-        Button('!?#')
-          .layoutWeight(1).height(this.keyHeight).fontSize(11).padding(0)
-          .fontColor($r('app.color.color_key_text_func'))
-          .backgroundColor($r('app.color.color_bg_key_bar'))
-          .borderRadius(this.radiusSize)
-          .margin(this.gapSize / 2)
-          .onClick(() => {
-            this.playHaptic();
-            this.toolbarLayer = ToolbarLayer.SYMBOL;
-          })
-
-        Button('0')
-          .layoutWeight(1.3).height(this.keyHeight).fontSize(26).padding(0)
-          .fontColor($r('app.color.color_key_text'))
-          .fontWeight(FontWeight.Medium)
-          .backgroundColor($r('app.color.color_bg_card'))
-          .borderRadius(this.radiusSize)
-          .margin(this.gapSize / 2)
-          .onClick(() => {
-            inputDirectText('0');
-            this.playHaptic();
-          })
-
-        Button('=')
-          .layoutWeight(1).height(this.keyHeight).fontSize(16).padding(0)
-          .fontColor($r('app.color.color_key_text_func'))
-          .backgroundColor($r('app.color.color_bg_key_bar'))
-          .borderRadius(this.radiusSize)
-          .margin(this.gapSize / 2)
-          .onClick(() => {
-            inputDirectText('=');
-            this.playHaptic();
-          })
-
-        Button('.')
-          .layoutWeight(1).height(this.keyHeight).fontSize(16).padding(0)
-          .fontColor($r('app.color.color_key_text_func'))
-          .backgroundColor($r('app.color.color_bg_key_bar'))
-          .borderRadius(this.radiusSize)
-          .margin(this.gapSize / 2)
-          .onClick(() => {
-            inputDirectText('.');
-            this.playHaptic();
-          })
-
-        Button('⏎')
-          .layoutWeight(1.5).height(this.keyHeight).fontSize(18).padding(0)
-          .fontColor($r('app.color.color_text_on_accent'))
-          .backgroundColor($r('app.color.color_accent'))
-          .borderRadius(this.radiusSize)
-          .margin(this.gapSize / 2)
-          .onClick(() => {
-            this.playHaptic();
-            this.keepPanelLayer(() => {
-              if (this.englishMode) inputEnglishReturn();
-              else inputReturn();
-            }, ToolbarLayer.NUMPAD);
-          })
-      }
-      .width('100%')
-      .padding({ left: 6, right: 6, top: this.gapSize })
+      this.panelBottomBar(this.numpadBarKeys())
     }
     .width('100%')
-    .padding({ left: 2, right: 2, bottom: 6 })
+    .padding({ left: 2, right: 2, bottom: this.bottomPadding })
   }
 
   private isNumpadDigit(item: string): boolean {
@@ -1402,25 +1448,48 @@ struct KeyboardPage {
     inputDirectText(item);
   }
 
-  /** 符号键: 与主键盘字母键同写法（普通 Button + 固定键高） */
+  /**
+   * 数字键盘按键: 数字大字号（0.5×键高）、运算/空格键白底灰字、⌫ func 灰底——与合并前视觉完全一致。
+   * 字号在内部经 this 读取 @State 计算（@Builder 多参数按值传递，参数里不得塞 keyHeight 的派生值）。
+   */
   @Builder
-  symbolKeyButton(item: string) {
+  numpadKeyButton(item: string) {
+    Button(item)
+      .layoutWeight(1).height(this.keyHeight)
+      .fontSize(this.isNumpadDigit(item) ? Math.floor(this.keyHeight * 0.5) : this.funcFont)
+      .fontColor(this.isNumpadDigit(item) ?
+        $r('app.color.color_key_text') : $r('app.color.color_key_text_func'))
+      .fontWeight(this.isNumpadDigit(item) ? FontWeight.Medium : FontWeight.Regular)
+      .backgroundColor(item === '⌫' ?
+        $r('app.color.color_bg_key_func') : $r('app.color.color_bg_card'))
+      .borderRadius(this.radiusSize)
+      .margin({ left: this.gapSize / 2, right: this.gapSize / 2 })
+      .stateStyles({ pressed: { backgroundColor: item === '⌫' ? '#cfcfcf' : '#e3e3e3' } })
+      .onClick(() => {
+        this.handleNumpadKey(item);
+      })
+  }
+
+  /**
+   * 符号面板按键: 白底黑字，与主键盘字母键同写法（普通 Button + 固定键高）。
+   * 字号在内部经 this 读取 @State 计算——@Builder 多参数按值传递不会随状态刷新，参数里不得塞 keyHeight 的派生值。
+   */
+  @Builder
+  panelKeyButton(label: string, weight: number, isFunc: boolean, digitLarge: boolean, onTap: () => void) {
     Button() {
-      Text(item)
-        .fontSize(this.getSymbolFontSize(item))
+      Text(label)
+        .fontSize(isFunc ? this.funcFont : digitLarge ? Math.floor(this.keyHeight * 0.5) : this.getSymbolFontSize(label))
         .fontFamily('THFeon')
-        .fontColor($r('app.color.color_key_text'))
+        .fontColor(isFunc ? $r('app.color.color_key_text_func') : $r('app.color.color_key_text'))
         .textAlign(TextAlign.Center)
         .maxLines(1)
     }
-    .layoutWeight(1).height(this.keyHeight)
-    .backgroundColor($r('app.color.color_bg_card'))
+    .layoutWeight(weight).height(this.keyHeight)
+    .backgroundColor(isFunc ? $r('app.color.color_bg_key_func') : $r('app.color.color_bg_card'))
     .borderRadius(this.radiusSize)
-    .margin(this.gapSize / 2)
-    .onClick(() => {
-      inputDirectText(item);
-      this.playHaptic();
-    })
+    .margin({ left: this.symGapSize / 2, right: this.symGapSize / 2 })
+    .stateStyles({ pressed: { backgroundColor: isFunc ? '#cfcfcf' : '#e3e3e3' } })
+    .onClick(() => { onTap(); })
   }
 
   /** 取当前符号页的第 rowIdx 行（行1/行2 各 10 键，行3 最多 8 键） */
@@ -1432,24 +1501,6 @@ struct KeyboardPage {
       return [];
     }
     return page.slice(start, end);
-  }
-
-  /** 竖向数字键盘按键: 数字大字号、功能键灰色（与主键盘功能键同写法） */
-  @Builder
-  numpadKeyButton(item: string) {
-    Button(item)
-      .layoutWeight(1).height(this.keyHeight)
-      .fontSize(this.isNumpadDigit(item) ? 26 : 18)
-      .fontColor(this.isNumpadDigit(item) ?
-        $r('app.color.color_key_text') : $r('app.color.color_key_text_func'))
-      .fontWeight(this.isNumpadDigit(item) ? FontWeight.Medium : FontWeight.Regular)
-      .backgroundColor(item === '⌫' ?
-        $r('app.color.color_bg_key_func') : $r('app.color.color_bg_card'))
-      .borderRadius(this.radiusSize)
-      .margin(this.gapSize / 2)
-      .onClick(() => {
-        this.handleNumpadKey(item);
-      })
   }
 
   /** 取数字键盘网格的第 rowIdx 行（每行 5 键） */
@@ -1469,7 +1520,7 @@ struct KeyboardPage {
 
   /** 粘贴板列表最大高度：面板总高 - 工具栏 - 底部留白，防止列表底端伸进系统条区域 */
   private getClipboardMaxHeight(): number {
-    const reserved = this.keyHeight + 30;
+    const reserved = this.keyHeight + this.bottomPadding;
     if (this.stackAreaHeight <= reserved) {
       return 300;
     }
@@ -1481,7 +1532,7 @@ struct KeyboardPage {
   buildEmojiLayer() {
     Row() {
       Button('←')
-        .width(48).height(36).fontSize(20).padding(0)
+        .width(this.toolbarBtnH + 12).height(this.toolbarBtnH).fontSize(this.toolbarIcon + 2).padding(0)
         .fontColor($r('app.color.color_text_secondary')).backgroundColor(Color.Transparent)
         .onClick(() => {
           this.getUIContext().animateTo({ duration: 200 }, () => {
@@ -1490,11 +1541,11 @@ struct KeyboardPage {
         })
 
       Text('颜文字')
-        .fontSize(15).fontColor($r('app.color.color_text_secondary'))
+        .fontSize(this.toolbarText).fontColor($r('app.color.color_text_secondary'))
         .layoutWeight(1).textAlign(TextAlign.Center)
 
       Button('↓')
-        .width(44).height(36).fontSize(18).padding(0)
+        .width(this.toolbarBtnH + 8).height(this.toolbarBtnH).fontSize(this.toolbarIcon).padding(0)
         .fontColor($r('app.color.color_text_secondary')).backgroundColor(Color.Transparent)
         .onClick(() => { hideKeyboard(); })
     }
@@ -1518,9 +1569,9 @@ struct KeyboardPage {
                 .textAlign(TextAlign.Center)
                 .maxLines(1)
             }
-              .width('100%').height(44)
+              .width('100%').height(Math.floor(this.keyHeight * 0.85))
               .backgroundColor($r('app.color.color_bg_card'))
-              .borderRadius(6)
+              .borderRadius(this.radiusSize)
               .padding(0)
               .onClick(() => {
                 inputDirectText(item);
@@ -1535,7 +1586,7 @@ struct KeyboardPage {
       .padding({ left: 6, right: 6 })
     }
     .width('100%')
-    .padding({ left: 2, right: 2, bottom: 6 })
+    .padding({ left: 2, right: 2, bottom: this.bottomPadding })
   }
 
   // ========== 气泡位置计算 ==========
@@ -1717,9 +1768,9 @@ struct KeyboardPage {
 
   private getSymbolFontSize(item: string): number {
     if (item.length > 1) {
-      return 16;
+      return Math.floor(this.keyHeight * 0.31);
     }
-    return 22;
+    return Math.floor(this.keyHeight * 0.42);
   }
 
   private getCurrentSymbolPages(): string[][] {

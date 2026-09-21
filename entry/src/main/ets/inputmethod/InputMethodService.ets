@@ -27,6 +27,8 @@ import { getPhysicalKeyboardExtraCandidates } from '../common/Symbols';
 import { initHapticSettings, refreshHapticSettings, triggerConfiguredHaptic } from '../common/HapticSettings';
 import { initClipboardHistory } from '../common/ClipboardHistory';
 import { startClipboardManager, stopClipboardManager } from '../common/ClipboardManager';
+import { clampPanelScale } from '../common/LayoutMetrics';
+import { getLayoutOptions, loadLayoutOptions } from '../common/LayoutSettings';
 
 const DOMAIN = 0x0001;
 const TAG = 'InputMethodService';
@@ -258,6 +260,7 @@ export default class InputMethodService extends InputMethodExtensionAbility {
   onCreate(want: Want): void {
     hilog.info(DOMAIN, TAG, 'InputMethodService onCreate');
     initHapticSettings(this.context);
+    loadLayoutOptions(this.context);
     initClipboardHistory(this.context).then(() => {
       startClipboardManager(this.context);
     }).catch((err: Error) => {
@@ -326,12 +329,14 @@ export default class InputMethodService extends InputMethodExtensionAbility {
       const isLandscape = dWidth > dHeight;
       // 横屏: 屏幕高度较小，使用较高比例保持键盘可用；竖屏: 沿用原有逻辑
       const rate = isLandscape ? 0.48 : ((dWidth < 800) ? 0.47 : 0.35);
-      const keyHeight = Math.floor(dHeight * rate);
+      // D：面板总高用户倍率（设置页"键盘高度"滑杆，0.8~1.25）
+      const panelScale = clampPanelScale(getLayoutOptions().panelScale);
+      const keyHeight = Math.floor(dHeight * rate * panelScale);
 
       return panel.resize(dWidth, keyHeight).then(() => {
         hilog.info(DOMAIN, TAG,
-          'Panel resized: %{public}d x %{public}d landscape=%{public}s rate=%{public}f',
-          dWidth, keyHeight, isLandscape.toString(), rate);
+          'Panel resized: %{public}d x %{public}d landscape=%{public}s rate=%{public}f scale=%{public}f',
+          dWidth, keyHeight, isLandscape.toString(), rate, panelScale);
       }).catch((err: Error) => {
         hilog.error(DOMAIN, TAG, 'Failed to resize panel: %{public}s', JSON.stringify(err));
       });
@@ -634,6 +639,13 @@ export default class InputMethodService extends InputMethodExtensionAbility {
         hilog.info(DOMAIN, TAG, 'Input started, physicalKb=%{public}s',
           this.physicalKeyboardActive.toString());
         initHapticSettings(this.context);
+        // 重读键盘外观设置（键高/总高/底部微调）：键高经 LayoutSettings 订阅热更新到键盘页，
+        // 总高在此处按新倍率 resize；物理键盘模式下软键盘面板是悬浮候选窗，不 resize。
+        loadLayoutOptions(this.context).then(() => {
+          if (!this.physicalKeyboardActive) {
+            this.resizePanelToCurrentDisplay();
+          }
+        });
         setKeyboardController(kbController);
         setTextInputClient(textInputClient);
         hideCandidatePanel();

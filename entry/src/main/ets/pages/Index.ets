@@ -1,9 +1,18 @@
 import { InputMethodListDialog, inputMethod } from '@kit.IMEKit';
+import {
+  KEY_SCALE_MIN, KEY_SCALE_MAX, KEY_SCALE_DEFAULT,
+  BOTTOM_ADJUST_MIN, BOTTOM_ADJUST_MAX, BOTTOM_ADJUST_DEFAULT,
+  PANEL_SCALE_MIN, PANEL_SCALE_MAX, PANEL_SCALE_DEFAULT
+} from '../common/LayoutMetrics';
+import { getLayoutOptions, loadLayoutOptions, saveLayoutOptions } from '../common/LayoutSettings';
 
 @Entry
 @Component
 struct Index {
   @State imeEnabled: boolean = false;
+  @State keyScale: number = KEY_SCALE_DEFAULT;
+  @State bottomAdjust: number = BOTTOM_ADJUST_DEFAULT;
+  @State panelScale: number = PANEL_SCALE_DEFAULT;
   private inputMethodListController: CustomDialogController = new CustomDialogController({
     builder: InputMethodListDialog({}),
     customStyle: true,
@@ -12,6 +21,26 @@ struct Index {
 
   aboutToAppear(): void {
     this.checkImeStatus();
+    const ctx = this.getUIContext().getHostContext();
+    if (ctx) {
+      loadLayoutOptions(ctx).then(() => {
+        const opts = getLayoutOptions();
+        this.keyScale = opts.keyScale;
+        this.bottomAdjust = opts.bottomAdjust;
+        this.panelScale = opts.panelScale;
+      });
+    }
+  }
+
+  private persistLayout(): void {
+    const ctx = this.getUIContext().getHostContext();
+    if (ctx) {
+      saveLayoutOptions(ctx, {
+        keyScale: this.keyScale,
+        bottomAdjust: this.bottomAdjust,
+        panelScale: this.panelScale
+      });
+    }
   }
 
   private checkImeStatus(): void {
@@ -80,6 +109,100 @@ struct Index {
           .fontSize(13)
           .fontColor($r('app.color.color_accent'))
           .fontWeight(FontWeight.Medium)
+      }
+      .width('90%')
+      .padding(16)
+      .borderRadius(12)
+      .backgroundColor($r('app.color.color_bg_card'))
+      .margin({ top: 16 })
+      .alignItems(HorizontalAlign.Start)
+
+      // 键盘外观设置卡片（D：键高倍率 + 底部避让微调，preferences 持久化，重开键盘生效）
+      Column() {
+        Text('键盘外观')
+          .fontSize(16)
+          .fontWeight(FontWeight.Medium)
+          .fontColor($r('app.color.color_text_primary'))
+          .margin({ bottom: 4 })
+          .alignSelf(ItemAlign.Start)
+
+        Text('调整后重新打开键盘生效')
+          .fontSize(12)
+          .fontColor($r('app.color.color_text_tertiary'))
+          .margin({ bottom: 8 })
+          .alignSelf(ItemAlign.Start)
+
+        Row() {
+          Text('键高')
+            .fontSize(14)
+            .fontColor($r('app.color.color_text_secondary'))
+            .width(56)
+          Slider({ value: this.keyScale, min: KEY_SCALE_MIN, max: KEY_SCALE_MAX, step: 0.01 })
+            .layoutWeight(1)
+            .onChange((value: number, _mode: SliderChangeMode) => {
+              this.keyScale = value;
+              this.persistLayout();
+            })
+          Text((this.keyScale * 100).toFixed(0) + '%')
+            .fontSize(14)
+            .fontColor($r('app.color.color_text_secondary'))
+            .width(44)
+            .textAlign(TextAlign.End)
+        }
+        .width('100%')
+
+        Row() {
+          Text('键盘高度')
+            .fontSize(14)
+            .fontColor($r('app.color.color_text_secondary'))
+            .width(56)
+          Slider({ value: this.panelScale, min: PANEL_SCALE_MIN, max: PANEL_SCALE_MAX, step: 0.01 })
+            .layoutWeight(1)
+            .onChange((value: number, _mode: SliderChangeMode) => {
+              this.panelScale = value;
+              this.persistLayout();
+            })
+          Text((this.panelScale * 100).toFixed(0) + '%')
+            .fontSize(14)
+            .fontColor($r('app.color.color_text_secondary'))
+            .width(44)
+            .textAlign(TextAlign.End)
+        }
+        .width('100%')
+        .margin({ top: 4 })
+
+        Row() {
+          Text('底部微调')
+            .fontSize(14)
+            .fontColor($r('app.color.color_text_secondary'))
+            .width(56)
+          Slider({ value: this.bottomAdjust, min: BOTTOM_ADJUST_MIN, max: BOTTOM_ADJUST_MAX, step: 1 })
+            .layoutWeight(1)
+            .onChange((value: number, _mode: SliderChangeMode) => {
+              this.bottomAdjust = value;
+              this.persistLayout();
+            })
+          Text((this.bottomAdjust >= 0 ? '+' : '') + this.bottomAdjust + 'px')
+            .fontSize(14)
+            .fontColor($r('app.color.color_text_secondary'))
+            .width(44)
+            .textAlign(TextAlign.End)
+        }
+        .width('100%')
+        .margin({ top: 4 })
+
+        Button('恢复默认')
+          .fontSize(13)
+          .fontColor($r('app.color.color_accent'))
+          .backgroundColor(Color.Transparent)
+          .alignSelf(ItemAlign.Start)
+          .margin({ top: 4 })
+          .onClick(() => {
+            this.keyScale = KEY_SCALE_DEFAULT;
+            this.bottomAdjust = BOTTOM_ADJUST_DEFAULT;
+            this.panelScale = PANEL_SCALE_DEFAULT;
+            this.persistLayout();
+          })
       }
       .width('90%')
       .padding(16)
