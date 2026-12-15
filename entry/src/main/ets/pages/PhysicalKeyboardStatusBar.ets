@@ -1,29 +1,35 @@
 import {
   getCandidates, getBuffer, isEnglishMode, inputSelectCandidate,
-  refreshInputState, setOnRefresh, setOnToolbarLayer, ToolbarLayer
+  refreshInputState, subscribeRefresh
 } from '../common/InputState';
 import { triggerKeyHaptic } from '../inputmethod/InputMethodService';
+import { FONT_TEXT } from '../common/Fonts';
 
+/** 物理键盘模式：软键盘面板复用为光标旁的悬浮候选窗 */
 @Entry
 @Component
 struct PhysicalKeyboardStatusBar {
   @State candidates: string[] = [];
   @State codeBuffer: string = '';
-  @State toolbarLayer: ToolbarLayer = ToolbarLayer.COLLAPSED;
   @State englishMode: boolean = false;
   private fontRegistered: boolean = false;
+  private unsubscribe: (() => void) | null = null;
 
   aboutToAppear(): void {
     this.registerFonts();
-    setOnRefresh(() => {
+    this.unsubscribe = subscribeRefresh(() => {
       this.candidates = getCandidates();
       this.codeBuffer = getBuffer();
       this.englishMode = isEnglishMode();
     });
-    setOnToolbarLayer((layer: ToolbarLayer) => {
-      this.toolbarLayer = layer;
-    });
     refreshInputState();
+  }
+
+  aboutToDisappear(): void {
+    if (this.unsubscribe) {
+      this.unsubscribe();
+      this.unsubscribe = null;
+    }
   }
 
   private registerFonts(): void {
@@ -31,14 +37,16 @@ struct PhysicalKeyboardStatusBar {
       return;
     }
     this.fontRegistered = true;
-    try {
-      this.getUIContext().getFont().registerFont({
-        familyName: 'THFeon',
-        familySrc: $rawfile('fonts/TH-Feon.ttf')
-      });
-    } catch (_e) {
-      // 字体注册失败时退回系统字体，不影响输入。
-    }
+    this.getUIContext().getFont().registerFont({
+      familyName: FONT_TEXT,
+      familySrc: $rawfile('fonts/LXGWWenKaiGBScreen.ttf')
+    });
+  }
+
+  private getSelectLabel(idx: number): string {
+    if (idx === 1) return ';';
+    if (idx === 2) return "'";
+    return (idx + 1).toString();
   }
 
   build() {
@@ -48,7 +56,7 @@ struct PhysicalKeyboardStatusBar {
           .fontSize(14)
           .fontColor($r('app.color.color_accent'))
           .fontWeight(FontWeight.Medium)
-          .fontFamily('THFeon')
+          .fontFamily(FONT_TEXT)
           .decoration({ type: TextDecorationType.Underline, color: $r('app.color.color_accent') })
           .margin({ right: 6 })
 
@@ -59,7 +67,7 @@ struct PhysicalKeyboardStatusBar {
                 .fontSize(11).fontColor($r('app.color.color_text_light')).margin({ right: 1 })
               Text(ch)
                 .fontSize(20).fontColor($r('app.color.color_candidate_text'))
-                .fontFamily('THFeon')
+                .fontFamily(FONT_TEXT)
                 .padding({ left: 4, right: 10, top: 3, bottom: 3 })
                 .onClick(() => {
                   inputSelectCandidate(ch);
@@ -84,11 +92,5 @@ struct PhysicalKeyboardStatusBar {
     .borderRadius(4)
     .shadow({ radius: 8, color: '#33000000', offsetX: 0, offsetY: 2 })
     .alignItems(VerticalAlign.Center)
-  }
-
-  private getSelectLabel(idx: number): string {
-    if (idx === 1) return ';';
-    if (idx === 2) return "'";
-    return (idx + 1).toString();
   }
 }

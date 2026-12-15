@@ -9,3 +9,5 @@
 /.appanalyzer
 /.bitfun/local.properties
 /.idea/
+/.cache/
+/.agents/

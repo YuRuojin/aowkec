@@ -3,32 +3,38 @@ import { getTextInputClient, getKeyboardController } from './Session';
 import { getTableMode } from './CodeTable';
 import { hideCandidatePanel, showCandidatePanel } from './CandidatePanelState';
 import { inputMethodEngine } from '@kit.IMEKit';
+import { hilog } from '@kit.PerformanceAnalysisKit';
 
-export enum ToolbarLayer {
-  COLLAPSED,
-  EXPANDED,
-  CANDIDATE,
-  CLIPBOARD,
-  SYMBOL,
-  NUMPAD,
-  ENGLISH,
-  EMOJI
-}
+const DOMAIN = 0x0001;
+const TAG = 'InputState';
+
+/** UTF-16 代理区：增补平面字符（生僻字、emoji）占两个码元 */
+const HIGH_SURROGATE_MIN = 0xD800;
+const HIGH_SURROGATE_MAX = 0xDBFF;
+const LOW_SURROGATE_MIN = 0xDC00;
+const LOW_SURROGATE_MAX = 0xDFFF;
+/** 回车与换行：ArkUI 编辑框把 \r\n 当成一个单位删除 */
+const CARRIAGE_RETURN = 0x0D;
+const LINE_FEED = 0x0A;
+/** emoji 序列的组成字符：零宽连接符、变体选择符、键帽 */
+const EMOJI_SEQUENCE_UNITS: number[] = [0x200D, 0xFE0E, 0xFE0F, 0x20E3];
+/** 等待编辑框处理一次删除的时间（ms）与最大等待次数：ArkUI 编辑框在下一帧布局时才执行提交的删除 */
+const EDIT_SETTLE_MS = 40;
+const EDIT_SETTLE_MAX_TRIES = 3;
 
 const engine = new CandidateEngine();
-let onRefresh: (() => void) | null = null;
-let onToolbarLayer: ((layer: ToolbarLayer) => void) | null = null;
+type RefreshListener = () => void;
+const refreshListeners: RefreshListener[] = [];
 let onLanguageModeChange: ((english: boolean) => void) | null = null;
-const CLEAR_TEXT_BATCH_SIZE = 16;
-const CLEAR_TEXT_MAX_ROUNDS = 24;
-const CLEAR_TEXT_INTERVAL_MS = 16;
 
 let englishMode = false;
-let clearTextTaskId = 0;
-let clearTextTimerId = -1;
+/** 编辑框对删除长度的计数方式：null 尚未判定；true 按码点（ArkUI 的编辑框，emoji 序列算一个）；false 按 UTF-16 码元 */
+let editorDeletesByCodePoint: boolean | null = null;
+/** 输入会话序号：会话切换后，之前安排的延迟核对不再执行 */
+let sessionSerial = 0;
 
 // 智能引号状态：记录上一次输入的是左引号还是右引号
-let singleQuoteOpen = false;  // true = 已输入左单引号 '，下次应输入右单引号 '
+let singleQuoteOpen = false;  // true = 已输入左单引号 '，下次应输入右引号 '
 let doubleQuoteOpen = false;  // true = 已输入左双引号 "，下次应输入右双引号 "
 
 // 中文模式下的副键符号映射
@@ -46,96 +52,129 @@ const EN_SUB_MAP: Record<string, string> = {
   'm': '/',        // / 斜杠
 };
 
-function cancelPendingClearText(): void {
-  clearTextTaskId++;
-  if (clearTextTimerId !== -1) {
-    clearTimeout(clearTextTimerId);
-    clearTextTimerId = -1;
-  }
+/** 编辑框操作记录：insert 是插入的文本；delete 是删除的文本，after 为 true 时是光标后的文本 */
+interface EditRecord {
+  kind: 'insert' | 'delete';
+  text: string;
+  after: boolean;
+  time: number;
 }
 
-function rawDeleteForward(length: number): void {
-  const client = getTextInputClient();
-  if (!client) return;
-  try {
-    client.deleteForward(length).catch(() => {
-      // ignore
-    });
-  } catch (_e) {
-    // ignore
+/** 连续的同类操作合并为一条记录的时间窗口（ms） */
+const EDIT_MERGE_MS: number = 1000;
+/** 操作历史的最大条数 */
+const EDIT_HISTORY_MAX: number = 100;
+/** 读取光标前后全部文本时的最大长度 */
+const TEXT_QUERY_MAX: number = 100000;
+
+/** 本次输入会话里由输入法完成的编辑框操作，供工具栏的撤销、重做使用 */
+const undoRecords: EditRecord[] = [];
+const redoRecords: EditRecord[] = [];
+
+function pushRecord(record: EditRecord): void {
+  undoRecords.push(record);
+  if (undoRecords.length > EDIT_HISTORY_MAX) {
+    undoRecords.shift();
   }
+  redoRecords.length = 0;
+  notifyUI();
 }
 
-function rawDeleteBackward(length: number): void {
-  const client = getTextInputClient();
-  if (!client) return;
-  try {
-    client.deleteBackward(length).catch(() => {
-      // ignore
-    });
-  } catch (_e) {
-    // ignore
-  }
-}
-
-function rawDeleteForwardAsync(length: number): Promise<boolean> {
-  const client = getTextInputClient();
-  if (!client) return Promise.resolve(false);
-  try {
-    if (length < 1) {
-      return Promise.resolve(false);
+/** 记录一次操作：时间窗口内的同类操作并入上一条记录 */
+function recordEdit(kind: 'insert' | 'delete', text: string, after: boolean): void {
+  if (text.length === 0) return;
+  const now = Date.now();
+  const last = undoRecords[undoRecords.length - 1];
+  if (last && last.kind === kind && last.after === after && now - last.time < EDIT_MERGE_MS) {
+    // 删除光标前的文本时，越晚删除的越靠左，拼在前面；其余情形按操作顺序拼接
+    last.text = kind === 'delete' && !after ? text + last.text : last.text + text;
+    last.time = now;
+    if (redoRecords.length > 0) {
+      redoRecords.length = 0;
+      notifyUI();
     }
-    return client.deleteForward(length).then((result: boolean) => {
-      return result;
-    }).catch(() => {
-      return false;
-    });
-  } catch (_e) {
-    return Promise.resolve(false);
-  }
-}
-
-function getForwardTextAsync(length: number): Promise<string> {
-  const client = getTextInputClient();
-  if (!client) return Promise.resolve('');
-  try {
-    if (length < 1) {
-      return Promise.resolve('');
-    }
-    return client.getForward(length).catch(() => {
-      return '';
-    });
-  } catch (_e) {
-    return Promise.resolve('');
-  }
-}
-
-function scheduleClearTextRound(taskId: number, round: number): void {
-  if (taskId !== clearTextTaskId || round >= CLEAR_TEXT_MAX_ROUNDS) {
     return;
   }
+  const record: EditRecord = { kind: kind, text: text, after: after, time: now };
+  pushRecord(record);
+}
 
-  getForwardTextAsync(CLEAR_TEXT_BATCH_SIZE).then((textBefore: string) => {
-    if (taskId !== clearTextTaskId) {
-      return;
+function isHighSurrogate(unit: number): boolean {
+  return unit >= HIGH_SURROGATE_MIN && unit <= HIGH_SURROGATE_MAX;
+}
+
+function isLowSurrogate(unit: number): boolean {
+  return unit >= LOW_SURROGATE_MIN && unit <= LOW_SURROGATE_MAX;
+}
+
+function isSurrogate(unit: number): boolean {
+  return isHighSurrogate(unit) || isLowSurrogate(unit);
+}
+
+/**
+ * text 的第 index 个码元能否按长度 1 整体删除：普通 BMP 字符在按码点与按码元计数的编辑框里都是 1；
+ * 代理对、emoji 序列的成分、\r\n 的一端不能。
+ */
+function isPlainUnit(text: string, index: number): boolean {
+  const code = text.charCodeAt(index);
+  if (isSurrogate(code) || EMOJI_SEQUENCE_UNITS.indexOf(code) >= 0) {
+    return false;
+  }
+  if (code === CARRIAGE_RETURN && index + 1 < text.length && text.charCodeAt(index + 1) === LINE_FEED) {
+    return false;
+  }
+  return !(code === LINE_FEED && index > 0 && text.charCodeAt(index - 1) === CARRIAGE_RETURN);
+}
+
+/** text 的 [from, to) 范围内是否全是普通字符 */
+function isPlainRange(text: string, from: number, to: number): boolean {
+  for (let i = from; i < to; i++) {
+    if (!isPlainUnit(text, i)) {
+      return false;
     }
-    if (textBefore.length === 0) {
-      return;
-    }
-    rawDeleteForwardAsync(textBefore.length).then(() => {
-      if (taskId !== clearTextTaskId) {
-        return;
-      }
-      clearTextTimerId = setTimeout(() => {
-        clearTextTimerId = -1;
-        scheduleClearTextRound(taskId, round + 1);
-      }, CLEAR_TEXT_INTERVAL_MS);
-    });
-  });
+  }
+  return true;
+}
+
+/** text 末尾是否是一个孤立的低位代理码元（前面没有高位代理） */
+function endsWithLoneLowSurrogate(text: string): boolean {
+  if (text.length === 0 || !isLowSurrogate(text.charCodeAt(text.length - 1))) {
+    return false;
+  }
+  return text.length < 2 || !isHighSurrogate(text.charCodeAt(text.length - 2));
+}
+
+/** text 从 from 起是否恰好是一个孤立的代理对：两侧没有 emoji 序列成分与其他代理对，按码点计数的编辑框一次就整体删除 */
+function isIsolatedPair(text: string, from: number): boolean {
+  if (from + 2 > text.length || !isHighSurrogate(text.charCodeAt(from)) || !isLowSurrogate(text.charCodeAt(from + 1))) {
+    return false;
+  }
+  const before = from > 0 ? text.charCodeAt(from - 1) : 0;
+  const after = from + 2 < text.length ? text.charCodeAt(from + 2) : 0;
+  return !isSurrogate(before) && EMOJI_SEQUENCE_UNITS.indexOf(before) < 0 &&
+    !isSurrogate(after) && EMOJI_SEQUENCE_UNITS.indexOf(after) < 0;
+}
+
+/** text 末尾的一个字符：增补平面字符是 2 个码元 */
+function lastCodePoint(text: string): string {
+  if (text.length >= 2 && isHighSurrogate(text.charCodeAt(text.length - 2)) &&
+    isLowSurrogate(text.charCodeAt(text.length - 1))) {
+    return text.substring(text.length - 2);
+  }
+  return text.substring(text.length - 1);
+}
+
+/** text 开头的一个字符：增补平面字符是 2 个码元 */
+function firstCodePoint(text: string): string {
+  if (text.length >= 2 && isHighSurrogate(text.charCodeAt(0)) && isLowSurrogate(text.charCodeAt(1))) {
+    return text.substring(0, 2);
+  }
+  return text.substring(0, 1);
 }
 
 function safeInsertText(text: string): void {
-  cancelPendingClearText();
+  if (text.length === 0) return;
+  recordEdit('insert', text, false);
   const client = getTextInputClient();
   if (!client) return;
   try {
@@ -147,18 +186,284 @@ function safeInsertText(text: string): void {
   }
 }
 
-function safeDeleteForward(length: number): void {
-  cancelPendingClearText();
-  rawDeleteForward(length);
+function safeInsertTextSync(text: string): void {
+  const client = getTextInputClient();
+  if (!client || text.length === 0) return;
+  try {
+    client.insertTextSync(text);
+  } catch (e) {
+    hilog.warn(DOMAIN, TAG, 'insertTextSync failed: %{public}s', JSON.stringify(e));
+  }
 }
 
-function safeDeleteBackward(length: number): void {
-  cancelPendingClearText();
-  rawDeleteBackward(length);
+function safeDeleteForwardSync(length: number): void {
+  const client = getTextInputClient();
+  if (!client || length < 1) return;
+  try {
+    client.deleteForwardSync(length);
+  } catch (e) {
+    hilog.warn(DOMAIN, TAG, 'deleteForwardSync failed: %{public}s', JSON.stringify(e));
+  }
+}
+
+function safeDeleteBackwardSync(length: number): void {
+  const client = getTextInputClient();
+  if (!client || length < 1) return;
+  try {
+    client.deleteBackwardSync(length);
+  } catch (e) {
+    hilog.warn(DOMAIN, TAG, 'deleteBackwardSync failed: %{public}s', JSON.stringify(e));
+  }
+}
+
+/** 同步读取光标前的文本，编辑框不可用时返回空字符串 */
+function getForwardTextSync(length: number): string {
+  const client = getTextInputClient();
+  if (!client || length < 1) return '';
+  try {
+    return client.getForwardSync(length);
+  } catch (e) {
+    hilog.warn(DOMAIN, TAG, 'getForwardSync failed: %{public}s', JSON.stringify(e));
+    return '';
+  }
+}
+
+/** 同步读取光标后的文本，编辑框不可用时返回空字符串 */
+function getBackwardTextSync(length: number): string {
+  const client = getTextInputClient();
+  if (!client || length < 1) return '';
+  try {
+    return client.getBackwardSync(length);
+  } catch (e) {
+    hilog.warn(DOMAIN, TAG, 'getBackwardSync failed: %{public}s', JSON.stringify(e));
+    return '';
+  }
+}
+
+/** 光标当前的下标（UTF-16 码元），编辑框不支持时返回 -1 */
+function cursorIndex(): number {
+  const client = getTextInputClient();
+  if (!client) return -1;
+  try {
+    return client.getTextIndexAtCursorSync();
+  } catch (e) {
+    hilog.warn(DOMAIN, TAG, 'getTextIndexAtCursorSync failed: %{public}s', JSON.stringify(e));
+    return -1;
+  }
+}
+
+/** text 里以 end 为结尾（不含 end）的连续特殊码元数量 */
+function specialRunBefore(text: string, end: number): number {
+  let run = 0;
+  while (run < end && !isPlainUnit(text, end - 1 - run)) {
+    run++;
+  }
+  return run;
+}
+
+/** text 里从 start 开始的连续特殊码元数量 */
+function specialRunAfter(text: string, start: number): number {
+  let run = 0;
+  while (start + run < text.length && !isPlainUnit(text, start + run)) {
+    run++;
+  }
+  return run;
+}
+
+/** 一次删除只回退 1 个码元，说明编辑框按码元计数；否则按码点计数 */
+function learnDeleteCounting(consumed: number): void {
+  editorDeletesByCodePoint = consumed !== 1;
+}
+
+/** 等编辑框处理完一次光标前的删除后，回调光标相对 before 回退的码元数；读不到或超时回调 -1 */
+function caretBackAfterSettle(before: number, tries: number, done: (moved: number) => void): void {
+  setTimeout(() => {
+    const after = cursorIndex();
+    if (before >= 0 && after >= 0) {
+      if (after < before) {
+        done(before - after);
+        return;
+      }
+      if (tries + 1 < EDIT_SETTLE_MAX_TRIES) {
+        caretBackAfterSettle(before, tries + 1, done);
+        return;
+      }
+    }
+    done(-1);
+  }, EDIT_SETTLE_MS);
+}
+
+/** expected 是删除前应当留在光标后的文本片段；删除 1 之后它的开头被删掉了几个码元，核对不出返回 -1 */
+function consumedPrefixUnits(expected: string, rest: string): number {
+  for (let k = 1; k <= expected.length; k++) {
+    if (rest.startsWith(expected.substring(k))) {
+      return k;
+    }
+  }
+  return -1;
+}
+
+/** 等编辑框处理完一次光标后的删除后，回调 expected 开头被删掉的码元数；核对不出回调 -1 */
+function consumedAfterSettle(expected: string, length: number, tries: number, done: (consumed: number) => void): void {
+  setTimeout(() => {
+    const consumed = consumedPrefixUnits(expected, getBackwardTextSync(length));
+    if (consumed < 0 && tries + 1 < EDIT_SETTLE_MAX_TRIES) {
+      consumedAfterSettle(expected, length, tries + 1, done);
+      return;
+    }
+    done(consumed);
+  }, EDIT_SETTLE_MS);
+}
+
+/**
+ * 删除光标前 text 末尾 count 个码元的文本（text 是光标前的文本，count 不超过它的长度）。
+ * 全是普通字符，或已判定编辑框按码元计数时，一次删除 count；已判定按码点计数且目标恰好是一个孤立的代理对时
+ * 删除 1；其余情况走 deleteBeforeByCodePoint。
+ */
+function deleteBeforeByUnits(text: string, count: number): void {
+  if (editorDeletesByCodePoint === false || isPlainRange(text, text.length - count, text.length)) {
+    safeDeleteForwardSync(count);
+    return;
+  }
+  if (editorDeletesByCodePoint === true && isIsolatedPair(text, text.length - count)) {
+    safeDeleteForwardSync(1);
+    return;
+  }
+  deleteBeforeByCodePoint(text, text.length, count);
+}
+
+/**
+ * 按码点计数的编辑框（或尚未判定计数方式时）从 text 的 end 处向前删除 remaining 个码元，其中含有特殊码元。
+ * 普通字符在两种计数方式下都是 1，按连续段一次删除；代理对、emoji 序列的成分、\r\n 每次只删除 1，
+ * 编辑框会把所在的整个字符或序列删掉。编辑框到下一帧才执行提交的删除，所以每一步都先等它处理完，
+ * 再按光标回退的码元数核对实际删掉了多少。
+ */
+function deleteBeforeByCodePoint(text: string, end: number, remaining: number): void {
+  const client = getTextInputClient();
+  const serial = sessionSerial;
+  setTimeout(() => {
+    if (serial !== sessionSerial || client !== getTextInputClient()) {
+      return;
+    }
+    let plain = 0;
+    while (plain < remaining && isPlainUnit(text, end - 1 - plain)) {
+      plain++;
+    }
+    const before = cursorIndex();
+    if (plain > 0) {
+      safeDeleteForwardSync(plain);
+      end -= plain;
+      remaining -= plain;
+    }
+    if (remaining <= 0) {
+      return;
+    }
+    safeDeleteForwardSync(1);
+    caretBackAfterSettle(before, 0, (moved: number) => {
+      if (serial !== sessionSerial || client !== getTextInputClient()) {
+        return;
+      }
+      let consumed = -1;
+      if (moved > plain) {
+        consumed = moved - plain;
+        learnDeleteCounting(consumed);
+      } else if (endsWithLoneLowSurrogate(getForwardTextSync(2))) {
+        // 读不到光标：光标前残留低位代理，说明只删掉了一个码元
+        safeDeleteForwardSync(1);
+        editorDeletesByCodePoint = false;
+        consumed = 2;
+      } else {
+        consumed = specialRunBefore(text, end);
+      }
+      const left = remaining - consumed;
+      if (left <= 0) {
+        return;
+      }
+      const leftEnd = end - consumed;
+      if (isPlainRange(text, leftEnd - left, leftEnd)) {
+        safeDeleteForwardSync(left);
+      } else {
+        deleteBeforeByCodePoint(text, leftEnd, left);
+      }
+    });
+  }, EDIT_SETTLE_MS);
+}
+
+/** 删除光标后 text 开头 count 个码元的文本，计数方式的处理同 deleteBeforeByUnits */
+function deleteAfterByUnits(text: string, count: number): void {
+  if (editorDeletesByCodePoint === false || isPlainRange(text, 0, count)) {
+    safeDeleteBackwardSync(count);
+    return;
+  }
+  if (editorDeletesByCodePoint === true && isIsolatedPair(text, 0)) {
+    safeDeleteBackwardSync(1);
+    return;
+  }
+  deleteAfterByCodePoint(text, 0, count);
+}
+
+/**
+ * 按码点计数的编辑框（或尚未判定计数方式时）从 text 的 start 处向后删除 remaining 个码元，其中含有特殊码元。
+ * 光标后的文本变短时光标不动，所以等编辑框处理完后按光标后还留着哪些字符核对。
+ */
+function deleteAfterByCodePoint(text: string, start: number, remaining: number): void {
+  const client = getTextInputClient();
+  const serial = sessionSerial;
+  setTimeout(() => {
+    if (serial !== sessionSerial || client !== getTextInputClient()) {
+      return;
+    }
+    let plain = 0;
+    while (plain < remaining && isPlainUnit(text, start + plain)) {
+      plain++;
+    }
+    const expected = text.substring(start + plain, start + remaining);
+    if (plain > 0) {
+      safeDeleteBackwardSync(plain);
+      start += plain;
+      remaining -= plain;
+    }
+    if (remaining <= 0) {
+      return;
+    }
+    safeDeleteBackwardSync(1);
+    consumedAfterSettle(expected, remaining, 0, (consumed: number) => {
+      if (serial !== sessionSerial || client !== getTextInputClient()) {
+        return;
+      }
+      const used = consumed > 0 ? consumed : specialRunAfter(text, start);
+      if (consumed > 0) {
+        learnDeleteCounting(consumed);
+      }
+      const left = remaining - used;
+      if (left <= 0) {
+        return;
+      }
+      const leftStart = start + used;
+      if (isPlainRange(text, leftStart, leftStart + left)) {
+        safeDeleteBackwardSync(left);
+      } else {
+        deleteAfterByCodePoint(text, leftStart, left);
+      }
+    });
+  }, EDIT_SETTLE_MS);
+}
+
+/** 删除光标前的一个字符（增补平面字符整体删除），记入操作历史 */
+function safeDeleteOneBeforeCursor(): void {
+  const deleted = lastCodePoint(getForwardTextSync(2));
+  recordEdit('delete', deleted, false);
+  deleteBeforeByUnits(deleted, deleted.length);
+}
+
+/** 删除光标后的一个字符（增补平面字符整体删除），记入操作历史 */
+function safeDeleteOneAfterCursor(): void {
+  const deleted = firstCodePoint(getBackwardTextSync(2));
+  recordEdit('delete', deleted, true);
+  deleteAfterByUnits(deleted, deleted.length);
 }
 
 function safeSendKeyFunction(action: number): void {
-  cancelPendingClearText();
   const client = getTextInputClient();
   if (!client) return;
   try {
@@ -171,7 +476,6 @@ function safeSendKeyFunction(action: number): void {
 }
 
 function safeSendEditorEnter(): void {
-  cancelPendingClearText();
   const client = getTextInputClient();
   if (!client) return;
   try {
@@ -189,11 +493,21 @@ function safeSendEditorEnter(): void {
   }
 }
 
-export function setOnRefresh(cb: () => void): void { onRefresh = cb; }
-export function setOnToolbarLayer(cb: (layer: ToolbarLayer) => void): void { onToolbarLayer = cb; }
+/** 订阅输入状态变化（候选、编码、中英文、引号配对），返回取消订阅函数 */
+export function subscribeRefresh(cb: RefreshListener): () => void {
+  refreshListeners.push(cb);
+  return () => {
+    const idx = refreshListeners.indexOf(cb);
+    if (idx >= 0) {
+      refreshListeners.splice(idx, 1);
+    }
+  };
+}
+
 export function setOnLanguageModeChange(cb: ((english: boolean) => void) | null): void {
   onLanguageModeChange = cb;
 }
+
 export function getCandidates(): string[] { return engine.getCandidates().slice(0, 32); }
 export function getBuffer(): string { return engine.getBuffer(); }
 export function isEnglishMode(): boolean { return englishMode; }
@@ -207,7 +521,16 @@ export function isComposing(): boolean {
 export function isSingleQuoteOpen(): boolean { return singleQuoteOpen; }
 export function isDoubleQuoteOpen(): boolean { return doubleQuoteOpen; }
 
-function notifyUI(): void { if (onRefresh) onRefresh(); }
+function notifyUI(): void {
+  const snapshot = refreshListeners.slice();
+  for (const cb of snapshot) {
+    try {
+      cb();
+    } catch (e) {
+      hilog.warn(DOMAIN, TAG, 'Refresh listener threw: %{public}s', JSON.stringify(e));
+    }
+  }
+}
 
 function notifyLanguageModeChange(changed: boolean): void {
   if (changed && onLanguageModeChange) {
@@ -230,7 +553,6 @@ export function switchToEnglishMode(): void {
   engine.clear();
   englishMode = true;
   hideCandidatePanel();
-  if (onToolbarLayer) onToolbarLayer(ToolbarLayer.ENGLISH);
   notifyLanguageModeChange(changed);
   notifyUI();
 }
@@ -240,7 +562,6 @@ export function switchToChineseMode(): void {
   englishMode = false;
   engine.clear();
   hideCandidatePanel();
-  if (onToolbarLayer) onToolbarLayer(ToolbarLayer.COLLAPSED);
   notifyLanguageModeChange(changed);
   notifyUI();
 }
@@ -250,11 +571,197 @@ export function inputEnglishLetter(letter: string): void {
 }
 
 export function inputEnglishBackspace(): void {
-  safeDeleteForward(1);
+  safeDeleteOneBeforeCursor();
 }
 
 export function inputForwardDelete(): void {
-  safeDeleteBackward(1);
+  safeDeleteOneAfterCursor();
+}
+
+/** 横滑选择删除的长度上限（防误触造成大段删除） */
+const SELECTION_DELETE_MAX_STEPS = 200;
+
+/** 空格键横滑移动光标：count 为正向右、负向左，每步一个字符 */
+export function moveCursorBySteps(count: number): void {
+  const client = getTextInputClient();
+  if (!client || count === 0) return;
+  const direction = count > 0 ? inputMethodEngine.Direction.CURSOR_RIGHT : inputMethodEngine.Direction.CURSOR_LEFT;
+  const steps = Math.min(Math.abs(count), SELECTION_DELETE_MAX_STEPS);
+  try {
+    for (let i = 0; i < steps; i++) {
+      client.moveCursorSync(direction);
+    }
+  } catch (e) {
+    hilog.warn(DOMAIN, TAG, 'moveCursor failed: %{public}s', JSON.stringify(e));
+  }
+}
+
+/** 退格键横滑选择：count 为正向右、负向左扩展选区，每步一个字符 */
+export function selectBySteps(count: number): void {
+  const client = getTextInputClient();
+  if (!client || count === 0) return;
+  const direction = count > 0 ? inputMethodEngine.Direction.CURSOR_RIGHT : inputMethodEngine.Direction.CURSOR_LEFT;
+  const movement: inputMethodEngine.Movement = { direction: direction };
+  const steps = Math.min(Math.abs(count), SELECTION_DELETE_MAX_STEPS);
+  try {
+    for (let i = 0; i < steps; i++) {
+      client.selectByMovementSync(movement);
+    }
+  } catch (e) {
+    hilog.warn(DOMAIN, TAG, 'selectByMovement failed: %{public}s', JSON.stringify(e));
+  }
+}
+
+/**
+ * 退格键横滑松开：横滑已经让编辑框把选区向右（total 为正）或向左扩展了 |total| 个字符，
+ * 按同样的长度删除；有选区的编辑框只删除选区本身。组合输入中向左滑动则清除编码。
+ * 公开 IME Kit 没有读取选区的接口，删除选区的操作不记入撤销历史。
+ */
+export function deleteSelection(total: number): void {
+  if (total === 0) return;
+  if (engine.getBuffer().length > 0 && total < 0) {
+    inputClear();
+    return;
+  }
+  const length = Math.min(Math.abs(total), SELECTION_DELETE_MAX_STEPS);
+  if (total > 0) {
+    safeDeleteBackwardSync(length);
+  } else {
+    safeDeleteForwardSync(length);
+  }
+}
+
+// ============ 撤销、重做与文本编辑 ============
+
+/** 开始一次新的输入会话：清空操作历史 */
+export function resetEditHistory(): void {
+  undoRecords.length = 0;
+  redoRecords.length = 0;
+}
+
+/** 开始或结束一次输入会话：丢弃未上屏的编码、候选与引号配对状态，作废等待中的删除核对 */
+export function resetInputSession(): void {
+  sessionSerial++;
+  editorDeletesByCodePoint = null;
+  engine.clear();
+  singleQuoteOpen = false;
+  doubleQuoteOpen = false;
+  hideCandidatePanel();
+  notifyUI();
+}
+
+export function canUndo(): boolean { return undoRecords.length > 0; }
+export function canRedo(): boolean { return redoRecords.length > 0; }
+
+/** 撤销上一次操作：撤销插入之前确认光标前仍是这次插入的文本，否则放弃这条记录 */
+export function undoLastEdit(): void {
+  const record = undoRecords.pop();
+  if (!record) return;
+  if (record.kind === 'insert') {
+    if (getForwardTextSync(record.text.length) === record.text) {
+      deleteBeforeByUnits(record.text, record.text.length);
+    }
+  } else {
+    safeInsertTextSync(record.text);
+  }
+  redoRecords.push(record);
+  notifyUI();
+}
+
+/** 重做上一次撤销的操作：重做删除之前确认对应位置的文本仍然一致 */
+export function redoLastEdit(): void {
+  const record = redoRecords.pop();
+  if (!record) return;
+  if (record.kind === 'insert') {
+    safeInsertTextSync(record.text);
+  } else if (record.after) {
+    if (getBackwardTextSync(record.text.length) === record.text) {
+      deleteAfterByUnits(record.text, record.text.length);
+    }
+  } else if (getForwardTextSync(record.text.length) === record.text) {
+    deleteBeforeByUnits(record.text, record.text.length);
+  }
+  undoRecords.push(record);
+  notifyUI();
+}
+
+/** 文本编辑：光标向 direction 方向移动一步 */
+export function moveCursorDirection(direction: number): void {
+  const client = getTextInputClient();
+  if (!client) return;
+  try {
+    client.moveCursorSync(direction);
+  } catch (e) {
+    hilog.warn(DOMAIN, TAG, 'moveCursorSync failed: %{public}s', JSON.stringify(e));
+  }
+}
+
+/** 文本编辑：选区向 direction 方向扩展一步 */
+export function selectByDirection(direction: number): void {
+  const client = getTextInputClient();
+  if (!client) return;
+  const movement: inputMethodEngine.Movement = { direction: direction };
+  try {
+    client.selectByMovementSync(movement);
+  } catch (e) {
+    hilog.warn(DOMAIN, TAG, 'selectByMovementSync failed: %{public}s', JSON.stringify(e));
+  }
+}
+
+/** 文本编辑：全选，范围从 0 到光标前后文本的总长度 */
+export function selectAllText(): void {
+  const client = getTextInputClient();
+  if (!client) return;
+  try {
+    const before = client.getForwardSync(TEXT_QUERY_MAX);
+    const after = client.getBackwardSync(TEXT_QUERY_MAX);
+    const range: inputMethodEngine.Range = { start: 0, end: before.length + after.length };
+    client.selectByRangeSync(range);
+  } catch (e) {
+    hilog.warn(DOMAIN, TAG, 'selectByRangeSync failed: %{public}s', JSON.stringify(e));
+  }
+}
+
+/** 文本编辑：删除光标前的一个字符 */
+export function deleteBeforeCursor(): void {
+  safeDeleteOneBeforeCursor();
+}
+
+/** 编辑框的输入类型（inputPattern），取不到时返回 -1 */
+export function getEditorInputPattern(): Promise<number> {
+  const client = getTextInputClient();
+  if (!client) return Promise.resolve(-1);
+  try {
+    return client.getEditorAttribute().then((attr: inputMethodEngine.EditorAttribute) => {
+      return attr.inputPattern;
+    }).catch(() => {
+      return -1;
+    });
+  } catch (_e) {
+    return Promise.resolve(-1);
+  }
+}
+
+/** 主键盘弹出项上屏：组合中的数字与 ; ' 选候选，其余先上屏原码再插入 */
+export function inputPopupText(text: string): void {
+  if (text.length === 0) return;
+  if (engine.getBuffer().length > 0) {
+    const idx = selectionIndexFor(text);
+    const candidates = engine.getCandidates();
+    if (idx >= 0 && idx < candidates.length) {
+      inputSelectCandidate(candidates[idx]);
+      return;
+    }
+    inputCommitRaw();
+  }
+  safeInsertText(text);
+}
+
+/** 选择器按键上屏：先上屏原码，再插入文本 */
+export function inputPickerText(text: string): void {
+  if (text.length === 0) return;
+  inputCommitRaw();
+  safeInsertText(text);
 }
 
 export function inputEnglishSpace(): void {
@@ -299,7 +806,7 @@ export function resolveAndInputSubSymbol(keyLabel: string, defaultSub: string): 
   // 中文模式：使用全角标点
   if (keyLabel === 'z') {
     // 智能单引号配对
-    const ch = singleQuoteOpen ? '’' : '‘';  // ' → '
+    const ch = singleQuoteOpen ? '’' : '‘';
     safeInsertText(ch);
     singleQuoteOpen = !singleQuoteOpen;
     notifyUI();
@@ -307,7 +814,7 @@ export function resolveAndInputSubSymbol(keyLabel: string, defaultSub: string): 
   }
   if (keyLabel === 'c') {
     // 智能双引号配对
-    const ch = doubleQuoteOpen ? '”' : '“';  // " → "
+    const ch = doubleQuoteOpen ? '”' : '“';
     safeInsertText(ch);
     doubleQuoteOpen = !doubleQuoteOpen;
     notifyUI();
@@ -335,29 +842,30 @@ export function getSubSymbolDisplay(keyLabel: string, defaultSub: string): strin
     return EN_SUB_MAP[keyLabel] || defaultSub;
   }
   // 中文模式
-  if (keyLabel === 'z') return singleQuoteOpen ? '’' : '‘';  // ' 或 '
-  if (keyLabel === 'c') return doubleQuoteOpen ? '”' : '“';  // " 或 "
+  if (keyLabel === 'z') return singleQuoteOpen ? '’' : '‘';
+  if (keyLabel === 'c') return doubleQuoteOpen ? '”' : '“';
   return CN_SUB_MAP[keyLabel] || defaultSub;
 }
 
-/** 直接删除一个字（绕过编码缓冲区，用于快速删除） */
-export function deleteOneChar(): void {
-  safeDeleteForward(1);
-}
-
-/** 安全清除光标前文本；常规光标在末尾时等价于清空当前输入框 */
+/**
+ * 清空编辑框：读出光标前后的全部文本，各按 UTF-16 长度删除一次。
+ * 按码点计数的编辑框删除到文本开头、末尾为止，不会越过边界。
+ * 撤销时按后进先出的顺序把光标后的文本、光标前的文本依次插回，所以光标后的删除记录先入历史。
+ */
 export function clearAllText(): void {
   clearBuffer();
-  cancelPendingClearText();
-  const taskId = clearTextTaskId;
-  scheduleClearTextRound(taskId, 0);
+  const before = getForwardTextSync(TEXT_QUERY_MAX);
+  const after = getBackwardTextSync(TEXT_QUERY_MAX);
+  recordEdit('delete', after, true);
+  recordEdit('delete', before, false);
+  safeDeleteForwardSync(before.length);
+  safeDeleteBackwardSync(after.length);
 }
 
 /** 仅清空编码缓冲区 */
 export function clearBuffer(): void {
   engine.clear();
   hideCandidatePanel();
-  if (onToolbarLayer) onToolbarLayer(ToolbarLayer.COLLAPSED);
   notifyUI();
 }
 
@@ -367,6 +875,24 @@ export function inputEnglishReturn(): void {
 }
 
 // ============ 中文模式 ============
+
+/** 弹出网格项作为候选选择键时的候选下标：1-9 选对应候选，; 选第 2 候选，' 选第 3 候选 */
+function selectionIndexFor(text: string): number {
+  if (text.length !== 1) {
+    return -1;
+  }
+  const code = text.charCodeAt(0);
+  if (code >= 49 && code <= 57) {
+    return code - 49;
+  }
+  if (text === ';') {
+    return 1;
+  }
+  if (text === '\'') {
+    return 2;
+  }
+  return -1;
+}
 
 /** 输入字母：只更新引擎，不插入输入框 */
 export function inputLetter(letter: string): void {
@@ -401,25 +927,17 @@ export function inputLetterWithExtraCandidates(letter: string, extraCandidates: 
     }
   }
 
-  if (onToolbarLayer) {
-    if (engine.getBuffer().length > 0) {
-      onToolbarLayer(ToolbarLayer.CANDIDATE);
-    } else {
-      onToolbarLayer(ToolbarLayer.COLLAPSED);
-    }
-  }
   updateCandidatePanelVisibility();
   notifyUI();
 }
 
-/** 退格：缓冲区有内容→缩短编码，为空→删除已上屏字符 */
+/** 退格：缓冲区有内容→缩短编码，为空→删除已上屏的一个字符（增补平面字符整体删除） */
 export function inputBackspace(): void {
   if (engine.getBuffer().length > 0) {
     engine.backspace();
   } else {
-    safeDeleteForward(1);
+    safeDeleteOneBeforeCursor();
   }
-  if (engine.getBuffer().length === 0 && onToolbarLayer) onToolbarLayer(ToolbarLayer.COLLAPSED);
   updateCandidatePanelVisibility();
   notifyUI();
 }
@@ -437,7 +955,6 @@ export function inputSpaceOrCommit(): void {
 
   engine.clear();
   hideCandidatePanel();
-  if (onToolbarLayer) onToolbarLayer(ToolbarLayer.COLLAPSED);
   notifyUI();
 }
 
@@ -446,7 +963,6 @@ export function inputSelectCandidate(ch: string): void {
   safeInsertText(ch);
   engine.clear();
   hideCandidatePanel();
-  if (onToolbarLayer) onToolbarLayer(ToolbarLayer.COLLAPSED);
   notifyUI();
 }
 
@@ -458,7 +974,6 @@ export function inputCommitRaw(): void {
   }
   engine.clear();
   hideCandidatePanel();
-  if (onToolbarLayer) onToolbarLayer(ToolbarLayer.COLLAPSED);
   notifyUI();
 }
 
@@ -471,7 +986,6 @@ export function inputComma(): void {
   engine.clear();
   hideCandidatePanel();
   safeInsertText('，');
-  if (onToolbarLayer) onToolbarLayer(ToolbarLayer.COLLAPSED);
   notifyUI();
 }
 
@@ -484,7 +998,6 @@ export function inputPeriod(): void {
   engine.clear();
   hideCandidatePanel();
   safeInsertText('。');
-  if (onToolbarLayer) onToolbarLayer(ToolbarLayer.COLLAPSED);
   notifyUI();
 }
 
@@ -492,7 +1005,6 @@ export function inputPeriod(): void {
 export function inputClear(): void {
   engine.clear();
   hideCandidatePanel();
-  if (onToolbarLayer) onToolbarLayer(ToolbarLayer.COLLAPSED);
   notifyUI();
 }
 
@@ -502,7 +1014,6 @@ export function inputReturn(): void {
   if (buf.length > 0) {
     safeInsertText(buf);
     engine.clear();
-    if (onToolbarLayer) onToolbarLayer(ToolbarLayer.COLLAPSED);
     hideCandidatePanel();
     notifyUI();
     return;
@@ -512,7 +1023,6 @@ export function inputReturn(): void {
   engine.clear();
   hideCandidatePanel();
   safeSendEditorEnter();
-  if (onToolbarLayer) onToolbarLayer(ToolbarLayer.COLLAPSED);
   notifyUI();
 }
 
@@ -520,7 +1030,6 @@ export function inputReturn(): void {
 export function hideKeyboard(): void {
   engine.clear();
   hideCandidatePanel();
-  if (onToolbarLayer) onToolbarLayer(ToolbarLayer.COLLAPSED);
   notifyUI();
   const controller = getKeyboardController();
   if (controller) {

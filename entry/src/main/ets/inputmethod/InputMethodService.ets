@@ -14,7 +14,7 @@ import {
   inputDirectText,
   inputLetterWithExtraCandidates,
   isEnglishMode, isComposing, setOnLanguageModeChange,
-  switchToChineseMode, switchToEnglishMode
+  switchToChineseMode, switchToEnglishMode, resetEditHistory, resetInputSession
 } from '../common/InputState';
 import {
   detectPhysicalKeyboard, onPhysicalKeyboardChange
@@ -24,7 +24,7 @@ import {
   CandidatePanelSnapshot, hideCandidatePanel, setOnCandidatePanelStateChange, updateCandidateCursor
 } from '../common/CandidatePanelState';
 import { getPhysicalKeyboardExtraCandidates } from '../common/Symbols';
-import { initHapticSettings, refreshHapticSettings, triggerConfiguredHaptic } from '../common/HapticSettings';
+import { triggerHaptic } from '../common/HapticSettings';
 import { initClipboardHistory } from '../common/ClipboardHistory';
 import { startClipboardManager, stopClipboardManager } from '../common/ClipboardManager';
 import { clampPanelScale } from '../common/LayoutMetrics';
@@ -230,10 +230,9 @@ function getKeyCharWithModifiers(code: number, shift: boolean, caps: boolean, ch
   return '';
 }
 
-/** 触发按键震动反馈：短促震动，与系统触感反馈手感一致 */
+/** 物理键盘候选点击的按键触感 */
 export function triggerKeyHaptic(): void {
-  refreshHapticSettings();
-  triggerConfiguredHaptic();
+  triggerHaptic('press');
 }
 
 export default class InputMethodService extends InputMethodExtensionAbility {
@@ -259,7 +258,6 @@ export default class InputMethodService extends InputMethodExtensionAbility {
 
   onCreate(want: Want): void {
     hilog.info(DOMAIN, TAG, 'InputMethodService onCreate');
-    initHapticSettings(this.context);
     loadLayoutOptions(this.context);
     initClipboardHistory(this.context).then(() => {
       startClipboardManager(this.context);
@@ -274,6 +272,7 @@ export default class InputMethodService extends InputMethodExtensionAbility {
     this.initPanels();
     this.initDisplayListener();
     this.initInputStartListener();
+    this.initInputStopListener();
     this.initSubtypeListener();
     this.initKeyboardDelegate();
     this.initPhysicalKeyboardListener();
@@ -638,8 +637,7 @@ export default class InputMethodService extends InputMethodExtensionAbility {
         textInputClient: inputMethodEngine.InputClient) => {
         hilog.info(DOMAIN, TAG, 'Input started, physicalKb=%{public}s',
           this.physicalKeyboardActive.toString());
-        initHapticSettings(this.context);
-        // 重读键盘外观设置（键高/总高/底部微调）：键高经 LayoutSettings 订阅热更新到键盘页，
+        // 重读键盘设置（键盘高度、底部留白等）：几何经 LayoutSettings 订阅热更新到键盘页，
         // 总高在此处按新倍率 resize；物理键盘模式下软键盘面板是悬浮候选窗，不 resize。
         loadLayoutOptions(this.context).then(() => {
           if (!this.physicalKeyboardActive) {
@@ -648,6 +646,9 @@ export default class InputMethodService extends InputMethodExtensionAbility {
         });
         setKeyboardController(kbController);
         setTextInputClient(textInputClient);
+        // 新的输入会话：丢弃上一个编辑框里未上屏的编码，撤销、重做只针对本次会话里的操作
+        resetInputSession();
+        resetEditHistory();
         hideCandidatePanel();
         if (this.physicalKeyboardActive) {
           // 物理键盘模式：自动收起软键盘面板，仅通过 KeyboardDelegate 处理输入
@@ -657,6 +658,20 @@ export default class InputMethodService extends InputMethodExtensionAbility {
       });
     } catch (err) {
       hilog.error(DOMAIN, TAG, 'Failed to init inputStart listener: %{public}s', JSON.stringify(err));
+    }
+  }
+
+  /** 编辑框停止绑定：丢弃未上屏的编码与候选，下一个编辑框不带着上一次的输入 */
+  private initInputStopListener(): void {
+    try {
+      const ability = inputMethodEngine.getInputMethodAbility();
+      ability.on('inputStop', () => {
+        hilog.info(DOMAIN, TAG, 'Input stopped');
+        resetInputSession();
+        hideCandidatePanel();
+      });
+    } catch (err) {
+      hilog.error(DOMAIN, TAG, 'Failed to init inputStop listener: %{public}s', JSON.stringify(err));
     }
   }
 

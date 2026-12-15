@@ -27,9 +27,8 @@ function rebuildIndex(): void {
   sortedCodes.sort();
 }
 
-export function useTigerTable(): void { tableMode = 'tiger'; rebuildIndex(); }
-export function useTigressTable(): void { tableMode = 'tigress'; rebuildIndex(); }
-export function usePinyinTable(): void { tableMode = 'pinyin'; rebuildIndex(); }
+/** 切换码表并重建排序数组（方案在设置页选择，键盘页在每次 inputStart 重读设置后应用） */
+export function useTable(mode: TableMode): void { tableMode = mode; rebuildIndex(); }
 export function getTableMode(): TableMode { return tableMode; }
 
 /** 初始化索引（在 initTables 之后调用一次） */

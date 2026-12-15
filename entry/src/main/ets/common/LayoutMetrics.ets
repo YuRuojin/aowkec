@@ -1,207 +1,380 @@
 /**
- * 面板几何的唯一来源（单一几何源）。
+ * 键盘几何的唯一来源：由面板像素尺寸与键盘设置解出全部整数像素坐标。
  *
- * 预算方程（显式，两头对齐）：
- *   available = H − safeBottom − extras(面板声明)
- *   used      = rows×keyH + gaps×gap
- *   residual  = available − used  → 显式分配：取整残差(≤divisor)吃进行距，其余归底部
- *   底部总留白 bottomPadding = safeBottom + bottomExtra —— "离系统条多远"是可计算、可调的单点变量。
+ * 结构与尺寸取自 fcitx5-android 源码：
+ * - 面板高度五等分，第一行是工具栏条（候选栏），其余四行是窗口区域（BaseKeyboard 的 4 行等高链）；
+ *   工具栏条内底部是 40vp 高的控件行，其上是预编辑行（PreeditUi）；
+ * - 文字/数字键盘为 3 行按键 + 底栏，选择器为 3 行翻页区 + 内嵌底栏（PickerLayout 的 25%）；
+ * - 字号、内边距等以 vp 给出，经屏幕密度换算为整数像素。
  *
- * 结构约束（与 KeyRow 组件配套）：
- * - 全键盘垂直行距的唯一产生点是 KeyRow 的 margin-top；按键不得带垂直 margin。
- * - 每个键面板用 PanelSpec 声明 rows/gaps/extras，布局消费必须与本方程一致（骨架校验）。
- * - 键高只在 here 算一次；主键盘/数字键盘共用 MAIN spec，符号面板用 SYMBOL spec
- *   （多 1 条间隙 + 进度条 3px），各面板底栏都精确落在自己的 bottomPadding 上。
- * - 只用面板净高做输入，绝不碰异步 avoidArea（历史教训：初次布局前拿不到值会导致
- *   同一面板渲染出两种键高）。
+ * 水平：10 个按键格铺满面板宽度（扣除两侧留白），格宽 u 取偶数；全部键位共用一套半格点阵，
+ * 任意键的左右边缘都落在 s + k × u / 2 上（s 为点阵左留白）。半格数为 h 的键宽 = h × u / 2。
  */
 
-/** 系统输入法切换条/导航条避让基准（C：校准常量）。2026-09 用户定稿：键高优先于底部精度，取 16px。 */
-export const SAFE_BOTTOM_BASE: number = 16;
+/** 工具栏条内控件行的高度（vp），对应 KawaiiBarComponent.HEIGHT */
+export const BAR_ROW_VP: number = 40;
+/** 工具栏条两侧的内缩（vp） */
+export const BAR_INSET_VP: number = 12;
+/** 预编辑文字字号（vp）：显示在工具栏条左上角的方案标签气泡里 */
+export const PREEDIT_FONT_VP: number = 14;
+/** 按下高亮相对按键格的内缩：横 3vp，竖 7vp（横屏 4vp），圆角 4vp */
+const KEY_MARGIN_H_VP: number = 3;
+const KEY_MARGIN_V_PORTRAIT_VP: number = 7;
+const KEY_MARGIN_V_LANDSCAPE_VP: number = 4;
+const KEY_RADIUS_VP: number = 4;
+/** 按键文字的行高与字号之比 */
+export const KEY_LINE_RATIO: number = 1.15;
+/** 字母与副键的默认字号（vp） */
+const LETTER_FONT_VP: number = 23;
+const HINT_FONT_VP: number = 10.667;
+/** 字母、副键内容区上下留白（vp） */
+const CONTENT_PAD_VP: number = 2;
 
-/** 行间隙系数：gap ≈ GAP_RATIO × 键高（取整残差会再补 0~1px）。 */
-const GAP_RATIO: number = 0.1;
-
-/**
- * 键高增幅（用户定稿 2026-09）：每个键拉高 10%，5 行合计总高 +0.5 个键高。
- * 主键盘与符号键盘走同一 computeMetrics，自动统一到新的高度。
- */
-const KEY_GROWTH: number = 1.1;
-
-/** 键高的用户倍率范围（D：键高自定义旋钮，受预算钳制）。 */
-export const KEY_SCALE_MIN: number = 0.85;
-export const KEY_SCALE_MAX: number = 1.2;
-export const KEY_SCALE_DEFAULT: number = 1.0;
-
-/** 面板总高的用户倍率范围（D：作用于 InputMethodService.resizePanelToCurrentDisplay 的基础比例）。 */
 export const PANEL_SCALE_MIN: number = 0.8;
 export const PANEL_SCALE_MAX: number = 1.25;
 export const PANEL_SCALE_DEFAULT: number = 1.0;
 
-export function clampPanelScale(v: number): number {
-  return clamp(v, PANEL_SCALE_MIN, PANEL_SCALE_MAX);
-}
-
-/** 底部避让的用户微调范围（D：直接加在 SAFE_BOTTOM_BASE 上）。 */
 export const BOTTOM_ADJUST_MIN: number = -12;
 export const BOTTOM_ADJUST_MAX: number = 12;
 export const BOTTOM_ADJUST_DEFAULT: number = 0;
 
-/** 首帧保守默认键高（首次 onAreaChange 修正一次即定型，避免零高度闪烁）。 */
-export const DEFAULT_KEY_HEIGHT: number = 52;
+export const SIDE_PADDING_MIN: number = 0;
+export const SIDE_PADDING_MAX: number = 40;
+export const SIDE_PADDING_DEFAULT: number = 0;
 
-/** D：键高/底部避让/面板总高的用户自定义输入（设置页持久化，见 LayoutSettings.ets）。 */
+export const CANDIDATE_COUNT_MIN: number = 3;
+export const CANDIDATE_COUNT_MAX: number = 8;
+export const CANDIDATE_COUNT_DEFAULT: number = 5;
+
+export const LONG_PRESS_DELAY_MIN: number = 100;
+export const LONG_PRESS_DELAY_MAX: number = 700;
+export const LONG_PRESS_DELAY_DEFAULT: number = 300;
+
+/** 自定义振动时长（ms），0 表示使用系统预设效果 */
+export const HAPTIC_MS_MIN: number = 0;
+export const HAPTIC_MS_MAX: number = 60;
+export const HAPTIC_MS_DEFAULT: number = 0;
+
+/** 自定义振动强度（0–100），0 表示使用系统默认强度 */
+export const HAPTIC_INTENSITY_MIN: number = 0;
+export const HAPTIC_INTENSITY_MAX: number = 100;
+export const HAPTIC_INTENSITY_DEFAULT: number = 0;
+
+export type SwipeSymbolDirection = 'down' | 'up' | 'none';
+/** 系统预设振动效果：轻柔 / 坚定 / 锐利 */
+export type HapticPreset = 'soft' | 'hard' | 'sharp';
+export type SchemeMode = 'tiger' | 'tigress' | 'pinyin';
+
+/** 键盘设置（设置页持久化，见 LayoutSettings.ets） */
 export interface LayoutOptions {
-  keyScale: number;
-  bottomAdjust: number;
+  // ---- 外观 ----
   panelScale: number;
+  bottomAdjust: number;
+  /** 键盘两侧留白（vp） */
+  sidePadding: number;
+  /** 候选栏单行显示的候选数 */
+  candidateCount: number;
+  // ---- 按键 ----
+  /** 按下时弹出预览气泡 */
+  popupOnKeyPress: boolean;
+  /** 字母始终显示为大写 */
+  keepLettersUppercase: boolean;
+  /** 滑动输入副键的方向 */
+  swipeSymbol: SwipeSymbolDirection;
+  /** 长按延时（ms），同时是双击的判定窗口 */
+  longPressDelay: number;
+  /** 空格键横滑移动光标 */
+  spaceSwipeMoveCursor: boolean;
+  /** 显示中英文切换键 */
+  showLangSwitchKey: boolean;
+  /** 默认展开工具栏 */
+  expandToolbarByDefault: boolean;
+  // ---- 触感 ----
+  hapticEnabled: boolean;
+  /** 松开按键时振动 */
+  hapticOnKeyUp: boolean;
+  /** 退格连发时振动 */
+  hapticOnRepeat: boolean;
+  hapticPreset: HapticPreset;
+  /** 按下、长按的振动时长（ms）与强度，0 表示系统默认 */
+  hapticPressMs: number;
+  hapticLongPressMs: number;
+  hapticPressIntensity: number;
+  hapticLongPressIntensity: number;
+  // ---- 输入方案 ----
+  tableMode: SchemeMode;
 }
 
 export const DEFAULT_LAYOUT_OPTIONS: LayoutOptions = {
-  keyScale: KEY_SCALE_DEFAULT,
+  panelScale: PANEL_SCALE_DEFAULT,
   bottomAdjust: BOTTOM_ADJUST_DEFAULT,
-  panelScale: PANEL_SCALE_DEFAULT
+  sidePadding: SIDE_PADDING_DEFAULT,
+  candidateCount: CANDIDATE_COUNT_DEFAULT,
+  popupOnKeyPress: true,
+  keepLettersUppercase: false,
+  swipeSymbol: 'down',
+  longPressDelay: LONG_PRESS_DELAY_DEFAULT,
+  spaceSwipeMoveCursor: true,
+  showLangSwitchKey: true,
+  expandToolbarByDefault: false,
+  hapticEnabled: true,
+  hapticOnKeyUp: false,
+  hapticOnRepeat: false,
+  hapticPreset: 'hard',
+  hapticPressMs: HAPTIC_MS_DEFAULT,
+  hapticLongPressMs: HAPTIC_MS_DEFAULT,
+  hapticPressIntensity: HAPTIC_INTENSITY_DEFAULT,
+  hapticLongPressIntensity: HAPTIC_INTENSITY_DEFAULT,
+  tableMode: 'tiger'
 };
 
-/** 面板预算声明：rows 键行数（工具栏+内容行+底栏）、gaps 间隙数、extras 非键行开销(px)。 */
-export interface PanelSpec {
-  rows: number;
-  gaps: number;
-  extras: number;
+export function clampPanelScale(v: number): number {
+  return Math.min(PANEL_SCALE_MAX, Math.max(PANEL_SCALE_MIN, v));
 }
 
-/** 主键盘 / 数字键盘 / 剪贴板 / 颜文字：工具栏 + 3 行 + 底栏，4 条间隙。 */
-export const PANEL_SPEC_MAIN: PanelSpec = { rows: 5, gaps: 4, extras: 0 };
+export function cloneLayoutOptions(o: LayoutOptions): LayoutOptions {
+  const copy: LayoutOptions = {
+    panelScale: o.panelScale,
+    bottomAdjust: o.bottomAdjust,
+    sidePadding: o.sidePadding,
+    candidateCount: o.candidateCount,
+    popupOnKeyPress: o.popupOnKeyPress,
+    keepLettersUppercase: o.keepLettersUppercase,
+    swipeSymbol: o.swipeSymbol,
+    longPressDelay: o.longPressDelay,
+    spaceSwipeMoveCursor: o.spaceSwipeMoveCursor,
+    showLangSwitchKey: o.showLangSwitchKey,
+    expandToolbarByDefault: o.expandToolbarByDefault,
+    hapticEnabled: o.hapticEnabled,
+    hapticOnKeyUp: o.hapticOnKeyUp,
+    hapticOnRepeat: o.hapticOnRepeat,
+    hapticPreset: o.hapticPreset,
+    hapticPressMs: o.hapticPressMs,
+    hapticLongPressMs: o.hapticLongPressMs,
+    hapticPressIntensity: o.hapticPressIntensity,
+    hapticLongPressIntensity: o.hapticLongPressIntensity,
+    tableMode: o.tableMode
+  };
+  return copy;
+}
 
-/** 符号键盘：工具栏 + 3 行 + 进度条(3px) + 底栏，5 条间隙（进度条前后各一条）。 */
-export const PANEL_SPEC_SYMBOL: PanelSpec = { rows: 5, gaps: 5, extras: 3 };
+/** 输入窗口：文字/数字键盘、三种选择器、剪贴板、文本编辑、展开候选 */
+export type WindowId = 'keyboard' | 'symbol' | 'emoji' | 'emoticon' | 'clipboard' | 'edit' | 'expanded';
 
-export interface KeyboardMetrics {
-  keyHeight: number;
-  gapSize: number;
-  radiusSize: number;
-  /** 底部总留白 = safeBottom + bottomExtra（面板最外层唯一底部 padding 来源） */
-  bottomPadding: number;
-  /** 字母键主字号 */
-  keyFont: number;
-  /** 副键字号 */
-  subFont: number;
-  /** 功能键字号 */
-  funcFont: number;
-  /** 底栏小字号（?123 / ABC / En 等） */
-  barFont: number;
-  /** 工具栏内按钮高度（撤/重/介/粘/余、↓ 等） */
-  toolbarBtnH: number;
-  /** 工具栏图标字号 */
-  toolbarIcon: number;
-  /** 工具栏文字字号（撤/重/介/English/颜文字 等） */
-  toolbarText: number;
-  bubbleW: number;
-  bubbleH: number;
-  bubbleTwoW: number;
-  bubbleTwoH: number;
-  bubbleGapSize: number;
-  bubbleRadius: number;
+/** 键盘窗口内的布局 */
+export type KeyboardLayout = 'text' | 'number';
+
+export type PickerKind = 'symbol' | 'emoji' | 'emoticon';
+
+export interface KeyboardGeometry {
+  /** 面板宽高与屏幕密度 */
+  w: number;
+  h: number;
+  density: number;
+  /** 字母格宽（偶数） */
+  u: number;
+  /** 点阵左留白 */
+  s: number;
+  /** 键行高度 */
+  rowH: number;
+  /** 工具栏条高度（与键行相同）、条内控件行高、预编辑行高、条两侧内缩 */
+  stripH: number;
+  barRowH: number;
+  preeditH: number;
+  barInset: number;
+  /** 底部避让高度（用户微调 + 取整余数） */
+  bottomH: number;
+  /** 横屏 */
+  landscape: boolean;
+  /** 工具栏按钮边长、工具栏图标字号、工具栏文字字号 */
+  btnSize: number;
+  iconFont: number;
+  barTextFont: number;
+  /** 按下高亮的内缩与圆角 */
+  keyMarginX: number;
+  keyMarginY: number;
+  keyRadius: number;
+  /** 字号：字母 23vp、副键 10.667vp、布局切换文字 16vp、空格 13vp、符号 23vp、数字 30vp */
+  letterFont: number;
+  hintFont: number;
+  switchFont: number;
+  spaceFont: number;
+  symbolFont: number;
+  numFont: number;
+  /** 字母行、副键行的行高 */
+  letterLine: number;
+  hintLine: number;
+  /** 候选 20vp、预编辑 14vp、剪贴板条目 14vp、弹出网格 23vp */
+  candFont: number;
+  preeditFont: number;
+  clipboardFont: number;
+  popupFont: number;
+  /** 强调色圆形（回车、激活的大写键与英文模式下的切换键）的直径：min(键宽, 键高, 35vp) */
+  circleD: number;
+  /** 空格条：高度、左右内缩（10vp）、圆角（3vp） */
+  spaceH: number;
+  spaceInsetX: number;
+  spaceRadius: number;
+  /** 按键弹出：网格单元 38×48vp、预览槽总高 116vp、圆角 4vp */
+  popupW: number;
+  popupKeyH: number;
+  popupH: number;
+  popupRadius: number;
+  /** 长按菜单：单元 48vp、圆形 33vp、位于按键上方 52vp */
+  menuKeySize: number;
+  menuOffsetY: number;
+  menuCircle: number;
+  /** 手势阈值：滑动输入副键 36vp，滑动步进 10vp */
+  swipeSymbolThreshold: number;
+  swipeStepThreshold: number;
+  /** 候选分隔线宽度、分页进度条高度（2vp）、剪贴板间距与圆角 */
+  dividerW: number;
+  indicatorH: number;
+  clipboardGap: number;
+  clipboardRadius: number;
+  /** 候选栏单行显示数 */
+  candSpanCount: number;
+  /** 滑动输入副键的方向：1 下滑、-1 上滑、0 关闭 */
+  swipeSymbolSign: number;
+  /** 按下时弹出预览气泡 */
+  popupEnabled: boolean;
+  /** 字母始终显示为大写 */
+  keepUppercase: boolean;
+  /** 长按延时（ms） */
+  longPressDelay: number;
+  /** 空格键横滑移动光标 */
+  cursorSwipe: boolean;
+  /** 显示中英文切换键 */
+  showLangKey: boolean;
+  /** 默认展开工具栏 */
+  toolbarExpanded: boolean;
+  /** 随设置变化的标签：变化时全部按键重新生成 */
+  keyTag: string;
 }
 
 function clamp(v: number, lo: number, hi: number): number {
   return Math.min(hi, Math.max(lo, v));
 }
 
-/** 行间隙下限（px）：键高倍率拉满时先压行距兜底。 */
-const MIN_GAP: number = 2;
+/** 数值转带单位的像素长度，供 ArkUI 的 Length 属性使用 */
+export function px(value: number): string {
+  return `${value}px`;
+}
+
+/** 半格数为 halfUnits 的键宽 */
+export function cellWidth(geo: KeyboardGeometry, halfUnits: number): number {
+  return halfUnits * geo.u / 2;
+}
 
 /**
- * 用同一键高推导单个面板的派生尺寸（行距/底部留白按该面板自己的 spec 预算求解）。
- * @returns 预算不足时返回 null
+ * 由面板像素宽高、屏幕密度与键盘设置解出完整几何。
+ * @param widthPx 面板宽（px）
+ * @param heightPx 面板高（px）
+ * @param density 屏幕密度（1vp 对应的 px 数）
+ * @param opts 键盘设置
  */
-function derivePanelMetrics(panelHeight: number, spec: PanelSpec, keyHeight: number, safeBottom: number): KeyboardMetrics | null {
-  const available = panelHeight - safeBottom - spec.extras;
-  let gapSize = Math.max(MIN_GAP, Math.floor(keyHeight * GAP_RATIO));
-  let used = spec.rows * keyHeight + spec.gaps * gapSize;
-  if (used > available) {
-    // 键高全局统一不回退，先压行距兜底
-    gapSize = Math.max(MIN_GAP, Math.floor((available - spec.rows * keyHeight) / spec.gaps));
-    used = spec.rows * keyHeight + spec.gaps * gapSize;
-    if (used > available) {
-      return null;
-    }
-  }
+export function computeGeometry(widthPx: number, heightPx: number, density: number, opts: LayoutOptions): KeyboardGeometry {
+  const w = Math.max(10, Math.floor(widthPx));
+  const h = Math.max(10, Math.floor(heightPx));
+  const den = Math.max(0.1, density);
+  const landscape = w > h;
+  const dp = (vp: number): number => Math.max(1, Math.round(vp * den));
+  const raw = (vp: number): number => Math.max(0, Math.round(vp * den));
+  const adj = clamp(opts.bottomAdjust, BOTTOM_ADJUST_MIN, BOTTOM_ADJUST_MAX);
+  const side = Math.min(raw(clamp(opts.sidePadding, SIDE_PADDING_MIN, SIDE_PADDING_MAX)), Math.floor(w / 5));
 
-  // 残留显式分配：取整残差(小)吃进行距；键高压缩(keyScale<1)产生的大残留全部归底部
-  let bottomExtra = available - used;
-  const roundingBudget = Math.ceil(spec.rows + spec.gaps * GAP_RATIO) + spec.gaps;
-  if (bottomExtra > 0 && bottomExtra <= roundingBudget) {
-    const gapAdd = Math.floor(bottomExtra / spec.gaps);
-    gapSize += gapAdd;
-    bottomExtra -= gapAdd * spec.gaps;
+  // ---- 水平 ----
+  let u = Math.floor((w - 2 * side) / 10);
+  if (u % 2 === 1) {
+    u -= 1;
   }
+  u = Math.max(2, u);
+  const s = side + Math.floor((w - 2 * side - 10 * u) / 2);
+
+  // ---- 垂直：五等分，第一行是工具栏条 ----
+  const usable = h - raw(Math.max(0, adj));
+  const rowH = Math.max(1, Math.floor(usable / 5));
+  const stripH = rowH;
+  const bottomH = h - 5 * rowH;
+  const barRowH = Math.min(stripH, dp(BAR_ROW_VP));
+  const circleD = Math.min(Math.round(1.5 * u), rowH, dp(35));
+  const spaceMinH = dp(26);
+  const spaceInsetY = rowH < spaceMinH ? 0 : Math.min(Math.floor((rowH - spaceMinH) / 2), dp(16));
+
+  // ---- 按键内容 ----
+  // 字母行 + 副键行（行高为字号的 KEY_LINE_RATIO 倍）加上下留白放不下时，等比缩小字号
+  const marginYVp = landscape ? KEY_MARGIN_V_LANDSCAPE_VP : KEY_MARGIN_V_PORTRAIT_VP;
+  const contentNeed = KEY_LINE_RATIO * (dp(LETTER_FONT_VP) + dp(HINT_FONT_VP)) + 2 * dp(CONTENT_PAD_VP);
+  const fit = Math.min(1, (rowH - 2 * raw(marginYVp)) / contentNeed);
+  const content = (vp: number): number => Math.max(1, Math.round(vp * den * fit));
+  const letterFont = content(LETTER_FONT_VP);
+  const hintFont = content(HINT_FONT_VP);
+  const swipeSymbolSign = opts.swipeSymbol === 'down' ? 1 : (opts.swipeSymbol === 'up' ? -1 : 0);
+  const longPressDelay = Math.round(clamp(opts.longPressDelay, LONG_PRESS_DELAY_MIN, LONG_PRESS_DELAY_MAX) / 10) * 10;
+  const letterLine = Math.round(letterFont * KEY_LINE_RATIO);
+  const hintLine = Math.round(hintFont * KEY_LINE_RATIO);
 
   return {
-    keyHeight,
-    gapSize,
-    radiusSize: Math.max(3, Math.floor(keyHeight * 0.13)),
-    bottomPadding: safeBottom + bottomExtra,
-    keyFont: Math.floor(keyHeight * 0.385),
-    subFont: Math.max(8, Math.floor(keyHeight * 0.2)),
-    funcFont: Math.floor(keyHeight * 0.35),
-    barFont: Math.max(10, Math.floor(keyHeight * 0.25)),
-    toolbarBtnH: Math.floor(keyHeight * 0.7),
-    toolbarIcon: Math.floor(keyHeight * 0.35),
-    toolbarText: Math.floor(keyHeight * 0.29),
-    bubbleW: keyHeight,
-    bubbleH: keyHeight,
-    bubbleTwoW: Math.floor(keyHeight * 96 / 52),
-    bubbleTwoH: keyHeight,
-    bubbleGapSize: Math.max(3, Math.floor(keyHeight * 6 / 52)),
-    bubbleRadius: Math.floor(keyHeight * 10 / 52)
+    w,
+    h,
+    density: den,
+    u,
+    s,
+    rowH,
+    stripH,
+    barRowH,
+    preeditH: stripH - barRowH,
+    barInset: dp(BAR_INSET_VP),
+    bottomH,
+    landscape,
+    btnSize: barRowH,
+    iconFont: dp(24),
+    barTextFont: dp(16),
+    keyMarginX: dp(KEY_MARGIN_H_VP),
+    keyMarginY: content(marginYVp),
+    keyRadius: dp(KEY_RADIUS_VP),
+    letterFont,
+    letterLine,
+    hintFont,
+    hintLine,
+    switchFont: dp(16),
+    spaceFont: dp(13),
+    symbolFont: dp(23),
+    numFont: dp(30),
+    candFont: dp(20),
+    preeditFont: dp(PREEDIT_FONT_VP),
+    clipboardFont: dp(14),
+    popupFont: dp(23),
+    circleD,
+    spaceH: rowH - 2 * spaceInsetY,
+    spaceInsetX: dp(10),
+    spaceRadius: dp(3),
+    popupW: dp(38),
+    popupKeyH: dp(48),
+    popupH: dp(116),
+    popupRadius: dp(4),
+    menuKeySize: dp(48),
+    menuOffsetY: dp(52),
+    menuCircle: dp(33),
+    swipeSymbolThreshold: dp(36),
+    swipeStepThreshold: dp(10),
+    dividerW: dp(1),
+    indicatorH: dp(2),
+    clipboardGap: dp(4),
+    clipboardRadius: dp(2),
+    candSpanCount: Math.round(clamp(opts.candidateCount, CANDIDATE_COUNT_MIN, CANDIDATE_COUNT_MAX)),
+    swipeSymbolSign,
+    popupEnabled: opts.popupOnKeyPress,
+    keepUppercase: opts.keepLettersUppercase,
+    longPressDelay,
+    cursorSwipe: opts.spaceSwipeMoveCursor,
+    showLangKey: opts.showLangSwitchKey,
+    toolbarExpanded: opts.expandToolbarByDefault,
+    keyTag: `${u}x${rowH}_${letterLine}x${hintLine}_${swipeSymbolSign}_${opts.popupOnKeyPress ? 1 : 0}_` +
+      `${longPressDelay}_${opts.spaceSwipeMoveCursor ? 1 : 0}_${opts.keepLettersUppercase ? 1 : 0}_` +
+      `${opts.showLangSwitchKey ? 1 : 0}`
   };
 }
 
-export interface MetricsPair {
-  main: KeyboardMetrics;
-  symbol: KeyboardMetrics;
-}
-
-/**
- * 由面板净高 + 用户选项计算主/符号两份派生尺寸。
- * 键高只解一次（按两个 spec 的最紧约束 + keyScale），主/符号严格同高——
- * 各面板底栏精确落在自己的 bottomPadding 上，工具栏/键行/底栏跨面板对齐。
- * @param panelHeight 面板净高（onAreaChange 回调值，已向下取整像素）
- * @param opts 用户自定义（keyScale / bottomAdjust / panelScale）
- * @returns 预算不足时返回 null（调用方忽略本次回调，保留当前尺寸）
- */
-export function computeMetricsPair(panelHeight: number, opts: LayoutOptions): MetricsPair | null {
-  const safeBottom = SAFE_BOTTOM_BASE + clamp(opts.bottomAdjust, BOTTOM_ADJUST_MIN, BOTTOM_ADJUST_MAX);
-  const availMain = panelHeight - safeBottom - PANEL_SPEC_MAIN.extras;
-  const availSymbol = panelHeight - safeBottom - PANEL_SPEC_SYMBOL.extras;
-  if (availMain < 100 || availSymbol < 100) {
-    return null;
-  }
-
-  // 键高上限按最紧 spec 求解：符号面板多 1 条间隙 + 3px 进度条，是约束方
-  const maxKeyH = Math.min(
-    Math.floor((availMain - PANEL_SPEC_MAIN.gaps * MIN_GAP) / PANEL_SPEC_MAIN.rows),
-    Math.floor((availSymbol - PANEL_SPEC_SYMBOL.gaps * MIN_GAP) / PANEL_SPEC_SYMBOL.rows));
-  if (maxKeyH < 20) {
-    return null;
-  }
-
-  const divisor = PANEL_SPEC_MAIN.rows + PANEL_SPEC_MAIN.gaps * GAP_RATIO;
-  const fullKeyH = Math.floor(availMain / divisor);
-  // KEY_GROWTH：每个键拉高 10%（总量 +0.5 键高，用户定稿 2026-09），超预算由下方 maxKeyH 钳制
-  let keyHeight = Math.floor(fullKeyH * clamp(opts.keyScale, KEY_SCALE_MIN, KEY_SCALE_MAX) * KEY_GROWTH);
-  if (keyHeight > maxKeyH) {
-    keyHeight = maxKeyH;
-  }
-  if (keyHeight < 20) {
-    return null;
-  }
-
-  const main = derivePanelMetrics(panelHeight, PANEL_SPEC_MAIN, keyHeight, safeBottom);
-  const symbol = derivePanelMetrics(panelHeight, PANEL_SPEC_SYMBOL, keyHeight, safeBottom);
-  if (!main || !symbol) {
-    return null;
-  }
-  return { main, symbol };
-}
+/** 首帧几何：onAreaChange 给出真实尺寸前的保守值（典型手机竖屏） */
+export const DEFAULT_GEO: KeyboardGeometry = computeGeometry(1264, 994, 3.25, DEFAULT_LAYOUT_OPTIONS);
