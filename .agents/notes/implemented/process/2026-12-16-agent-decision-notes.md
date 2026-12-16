@@ -8,7 +8,7 @@ Status: implemented
 
 ## Decision
 
-项目采用用户范围 `write-notes-like-deepseek` skill 维护决策。`AGENTS.md` 只保留项目入口、必须执行的操作规则和现行笔记链接。决策正文存放在 `.agents/notes/{lifecycle}/{class}/yyyy-mm-dd-topic.md`，lifecycle 使用 proposed、implemented、rejected、archived，class 使用 feature、bug-fix、simplification、architecture、process、testing。`.gitignore` 继续忽略 `.agents` 下的其他本地文件，并显式保留 `.agents/notes/`，使决策随仓库保存。故障 HTML 报告、缓存和官方发布包中的非构建文件保持忽略，官方发布包只跟踪 `fcitx5_单字.txt`、`fcitx5_字词.txt` 与 `pinyin_simp.dict.yaml` 三份构建输入。
+项目采用用户范围 `write-notes-like-deepseek` skill 维护决策。`AGENTS.md` 只保留项目入口、必须执行的操作规则和现行笔记链接。决策正文存放在 `.agents/notes/{lifecycle}/{class}/yyyy-mm-dd-topic.md`，lifecycle 使用 proposed、implemented、rejected、archived，class 使用 feature、bug-fix、simplification、architecture、process、testing。`.gitignore` 继续忽略 `.agents` 下的其他本地文件，并显式保留 `.agents/notes/`，使决策随仓库保存。故障 HTML 报告、缓存和官方发布包中的非构建文件保持忽略，官方发布包只跟踪 `fcitx5_单字.txt`、`fcitx5_字词.txt` 与 `pinyin_simp.dict.yaml` 三份构建输入。忽略规则只覆盖当前工具链与测试产物，不保留项目未使用的 C++ 和 `.bitfun` 规则。
 
 行为、架构、跨文件接口、流程工具、测试策略以及落盘、网络或配置格式的修改必须创建或更新笔记。纯排版、无歧义重命名、局部显式修复等机械修改直接修改代码。
 

@@ -1,13 +1,8 @@
 /oh_modules
 **/build
 /.hvigor
-.cxx
-/.clangd
-/.clang-format
-/.clang-tidy
 **/.test
 /.appanalyzer
-/.bitfun/local.properties
 /.idea/
 /.cache/
 /.agents/*
