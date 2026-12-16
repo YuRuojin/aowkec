@@ -668,6 +668,8 @@ export default class InputMethodService extends InputMethodExtensionAbility {
       ability.on('inputStop', () => {
         hilog.info(DOMAIN, TAG, 'Input stopped');
         resetInputSession();
+        setTextInputClient(null);
+        setKeyboardController(null);
         hideCandidatePanel();
       });
     } catch (err) {

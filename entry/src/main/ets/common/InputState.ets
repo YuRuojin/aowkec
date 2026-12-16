@@ -1,9 +1,10 @@
 import { CandidateEngine } from './CandidateEngine';
 import { getTextInputClient, getKeyboardController } from './Session';
-import { getTableMode } from './CodeTable';
+import { getTableMode, lookupPinyinByCode, lookupPinyinByPrefix, lookupTigerCode } from './CodeTable';
 import { hideCandidatePanel, showCandidatePanel } from './CandidatePanelState';
 import { inputMethodEngine } from '@kit.IMEKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
+import { BusinessError } from '@kit.BasicServicesKit';
 
 const DOMAIN = 0x0001;
 const TAG = 'InputState';
@@ -28,10 +29,17 @@ const refreshListeners: RefreshListener[] = [];
 let onLanguageModeChange: ((english: boolean) => void) | null = null;
 
 let englishMode = false;
+let autoEnglishEditor = false;
+let englishBeforeAuto = false;
+let reverseLookup = false;
+let reverseBuffer: string = '';
+let reverseCandidates: string[] = [];
 /** 编辑框对删除长度的计数方式：null 尚未判定；true 按码点（ArkUI 的编辑框，emoji 序列算一个）；false 按 UTF-16 码元 */
 let editorDeletesByCodePoint: boolean | null = null;
 /** 输入会话序号：会话切换后，之前安排的延迟核对不再执行 */
 let sessionSerial = 0;
+/** 每次退格、上屏或会话切换后，作废尚未完成的特殊字符补删 */
+let backspaceSerial = 0;
 
 // 智能引号状态：记录上一次输入的是左引号还是右引号
 let singleQuoteOpen = false;  // true = 已输入左单引号 '，下次应输入右引号 '
@@ -172,23 +180,37 @@ function firstCodePoint(text: string): string {
   return text.substring(0, 1);
 }
 
+function cancelPendingBackspaces(): void {
+  backspaceSerial++;
+}
+
 function safeInsertText(text: string): void {
   if (text.length === 0) return;
-  recordEdit('insert', text, false);
   const client = getTextInputClient();
   if (!client) return;
+  cancelPendingBackspaces();
+  const serial = sessionSerial;
   try {
-    client.insertText(text).catch(() => {
-      // 输入端异常不应破坏输入法状态。
+    client.insertText(text).then((succeeded: boolean) => {
+      if (!succeeded) {
+        hilog.warn(DOMAIN, TAG, 'insertText returned false, length=%{public}d', text.length);
+        return;
+      }
+      if (serial === sessionSerial && client === getTextInputClient()) {
+        recordEdit('insert', text, false);
+      }
+    }).catch((e: BusinessError) => {
+      hilog.warn(DOMAIN, TAG, 'insertText failed: %{public}s', JSON.stringify(e));
     });
-  } catch (_e) {
-    // 输入端异常不应破坏输入法状态。
+  } catch (e) {
+    hilog.warn(DOMAIN, TAG, 'insertText threw: %{public}s', JSON.stringify(e));
   }
 }
 
 function safeInsertTextSync(text: string): void {
   const client = getTextInputClient();
   if (!client || text.length === 0) return;
+  cancelPendingBackspaces();
   try {
     client.insertTextSync(text);
   } catch (e) {
@@ -449,11 +471,89 @@ function deleteAfterByCodePoint(text: string, start: number, remaining: number):
   }, EDIT_SETTLE_MS);
 }
 
+function currentDeleteClient(client: inputMethodEngine.InputClient, serial: number, repeatSerial: number): boolean {
+  return serial === sessionSerial && repeatSerial === backspaceSerial && client === getTextInputClient();
+}
+
+async function deleteBeforeAsync(client: inputMethodEngine.InputClient, length: number): Promise<boolean> {
+  const succeeded = await client.deleteForward(length);
+  if (!succeeded) {
+    hilog.warn(DOMAIN, TAG, 'deleteForward returned false, length=%{public}d', length);
+    return false;
+  }
+  return true;
+}
+
+function settleEditor(): Promise<void> {
+  return new Promise<void>((resolve: () => void) => {
+    setTimeout(resolve, EDIT_SETTLE_MS);
+  });
+}
+
+/** 异步读取光标前文本；失败返回 null，不阻塞删除调用 */
+function readForwardForDelete(client: inputMethodEngine.InputClient): Promise<string | null> {
+  return client.getForward(2).then((text: string): string => text)
+    .catch((e: BusinessError): null => {
+      hilog.warn(DOMAIN, TAG, 'getForward for backspace failed: %{public}s', JSON.stringify(e));
+      return null;
+    });
+}
+
+/** 删除先执行，读取只用于历史记录与特殊字符补删；每次退格独立，避免同步 IPC 和 Promise 排队卡住键盘 */
+async function deleteOneBeforeCursor(client: inputMethodEngine.InputClient, serial: number, repeatSerial: number): Promise<void> {
+  if (!currentDeleteClient(client, serial, repeatSerial)) {
+    return;
+  }
+  const textPromise = readForwardForDelete(client);
+  if (!await deleteBeforeAsync(client, 1) || !currentDeleteClient(client, serial, repeatSerial)) {
+    return;
+  }
+
+  const text = await textPromise;
+  if (!currentDeleteClient(client, serial, repeatSerial)) {
+    return;
+  }
+  const deleted = text === null ? '' : lastCodePoint(text);
+  if (deleted.length > 0) {
+    recordEdit('delete', deleted, false);
+  }
+  const special = deleted.length > 0 && !isPlainRange(deleted, 0, deleted.length);
+  if (text !== null && !special) {
+    return;
+  }
+  if (editorDeletesByCodePoint === false && deleted.length > 1) {
+    await deleteBeforeAsync(client, 1);
+    return;
+  }
+
+  await settleEditor();
+  if (!currentDeleteClient(client, serial, repeatSerial)) {
+    return;
+  }
+  const remaining = await readForwardForDelete(client);
+  if (remaining === null || !currentDeleteClient(client, serial, repeatSerial)) {
+    return;
+  }
+  if (endsWithLoneLowSurrogate(remaining)) {
+    editorDeletesByCodePoint = false;
+    await deleteBeforeAsync(client, 1);
+  } else {
+    editorDeletesByCodePoint = true;
+  }
+}
+
 /** 删除光标前的一个字符（增补平面字符整体删除），记入操作历史 */
 function safeDeleteOneBeforeCursor(): void {
-  const deleted = lastCodePoint(getForwardTextSync(2));
-  recordEdit('delete', deleted, false);
-  deleteBeforeByUnits(deleted, deleted.length);
+  const client = getTextInputClient();
+  if (!client) {
+    return;
+  }
+  const serial = sessionSerial;
+  backspaceSerial++;
+  const repeatSerial = backspaceSerial;
+  deleteOneBeforeCursor(client, serial, repeatSerial).catch((e: BusinessError): void => {
+    hilog.warn(DOMAIN, TAG, 'Backspace failed: %{public}s', JSON.stringify(e));
+  });
 }
 
 /** 删除光标后的一个字符（增补平面字符整体删除），记入操作历史 */
@@ -508,14 +608,36 @@ export function setOnLanguageModeChange(cb: ((english: boolean) => void) | null)
   onLanguageModeChange = cb;
 }
 
-export function getCandidates(): string[] { return engine.getCandidates().slice(0, 32); }
-export function getBuffer(): string { return engine.getBuffer(); }
+function clearReverseLookup(): void {
+  reverseLookup = false;
+  reverseBuffer = '';
+  reverseCandidates = [];
+}
+
+export function getCandidates(): string[] {
+  return reverseLookup ? reverseCandidates.slice(0, 32) : engine.getCandidates().slice(0, 32);
+}
+
+export function getBuffer(): string {
+  return reverseLookup ? `*${reverseBuffer}` : engine.getBuffer();
+}
+
 export function isEnglishMode(): boolean { return englishMode; }
+export function isPinyinReverse(): boolean { return reverseLookup; }
 export function refreshInputState(): void { notifyUI(); }
+
+/** 反查候选的展示文字：单字附虎码，实际上屏仍使用原始候选文本 */
+export function getCandidateDisplay(text: string): string {
+  if (!reverseLookup) {
+    return text;
+  }
+  const code = lookupTigerCode(text);
+  return code.length > 0 ? `${text} ~ ${code}` : text;
+}
 
 /** 当前是否有编码 buffer — 用于物理键盘模式下判断是否正在组合输入 */
 export function isComposing(): boolean {
-  return engine.getBuffer().length > 0;
+  return reverseLookup || engine.getBuffer().length > 0;
 }
 
 export function isSingleQuoteOpen(): boolean { return singleQuoteOpen; }
@@ -539,7 +661,9 @@ function notifyLanguageModeChange(changed: boolean): void {
 }
 
 function updateCandidatePanelVisibility(): void {
-  if (engine.getBuffer().length > 0 && engine.getCandidates().length > 0) {
+  const visible = reverseLookup ? reverseBuffer.length > 0 && reverseCandidates.length > 0 :
+    engine.getBuffer().length > 0 && engine.getCandidates().length > 0;
+  if (visible) {
     showCandidatePanel();
   } else {
     hideCandidatePanel();
@@ -550,6 +674,7 @@ function updateCandidatePanelVisibility(): void {
 
 export function switchToEnglishMode(): void {
   const changed = !englishMode;
+  clearReverseLookup();
   engine.clear();
   englishMode = true;
   hideCandidatePanel();
@@ -560,10 +685,36 @@ export function switchToEnglishMode(): void {
 export function switchToChineseMode(): void {
   const changed = englishMode;
   englishMode = false;
+  clearReverseLookup();
   engine.clear();
   hideCandidatePanel();
   notifyLanguageModeChange(changed);
   notifyUI();
+}
+
+/** 邮箱与 URI 自动使用英文；回到其他输入类型时恢复进入自动英文前的语言 */
+export function applyEditorInputPattern(pattern: number): void {
+  const needsEnglish = pattern === inputMethodEngine.PATTERN_EMAIL || pattern === inputMethodEngine.PATTERN_URI;
+  if (needsEnglish) {
+    if (!autoEnglishEditor) {
+      autoEnglishEditor = true;
+      englishBeforeAuto = englishMode;
+    }
+    if (!englishMode) {
+      switchToEnglishMode();
+    }
+    return;
+  }
+  if (autoEnglishEditor) {
+    autoEnglishEditor = false;
+    if (englishBeforeAuto !== englishMode) {
+      if (englishBeforeAuto) {
+        switchToEnglishMode();
+      } else {
+        switchToChineseMode();
+      }
+    }
+  }
 }
 
 export function inputEnglishLetter(letter: string): void {
@@ -619,7 +770,7 @@ export function selectBySteps(count: number): void {
  */
 export function deleteSelection(total: number): void {
   if (total === 0) return;
-  if (engine.getBuffer().length > 0 && total < 0) {
+  if (isComposing() && total < 0) {
     inputClear();
     return;
   }
@@ -642,7 +793,9 @@ export function resetEditHistory(): void {
 /** 开始或结束一次输入会话：丢弃未上屏的编码、候选与引号配对状态，作废等待中的删除核对 */
 export function resetInputSession(): void {
   sessionSerial++;
+  cancelPendingBackspaces();
   editorDeletesByCodePoint = null;
+  clearReverseLookup();
   engine.clear();
   singleQuoteOpen = false;
   doubleQuoteOpen = false;
@@ -745,6 +898,18 @@ export function getEditorInputPattern(): Promise<number> {
 /** 主键盘弹出项上屏：组合中的数字与 ; ' 选候选，其余先上屏原码再插入 */
 export function inputPopupText(text: string): void {
   if (text.length === 0) return;
+  const mode = getTableMode();
+  if (text === '*' && !englishMode && (mode === 'tiger' || mode === 'tigress')) {
+    if (!reverseLookup) {
+      startPinyinReverse();
+    }
+    return;
+  }
+  if (reverseLookup) {
+    inputCommitRaw();
+    safeInsertText(text);
+    return;
+  }
   if (engine.getBuffer().length > 0) {
     const idx = selectionIndexFor(text);
     const candidates = engine.getCandidates();
@@ -780,6 +945,9 @@ export function inputEnglishPeriod(): void {
 
 /** 直接插入文本（用于数字、符号等副键，不受中英文模式影响） */
 export function inputDirectText(text: string): void {
+  if (reverseLookup) {
+    inputClear();
+  }
   safeInsertText(text);
 }
 
@@ -853,17 +1021,50 @@ export function getSubSymbolDisplay(keyLabel: string, defaultSub: string): strin
  * 撤销时按后进先出的顺序把光标后的文本、光标前的文本依次插回，所以光标后的删除记录先入历史。
  */
 export function clearAllText(): void {
+  sessionSerial++;
+  cancelPendingBackspaces();
   clearBuffer();
-  const before = getForwardTextSync(TEXT_QUERY_MAX);
-  const after = getBackwardTextSync(TEXT_QUERY_MAX);
-  recordEdit('delete', after, true);
-  recordEdit('delete', before, false);
-  safeDeleteForwardSync(before.length);
-  safeDeleteBackwardSync(after.length);
+  const client = getTextInputClient();
+  if (!client) {
+    return;
+  }
+  const serial = sessionSerial;
+  const repeatSerial = backspaceSerial;
+  try {
+    Promise.all<string>([client.getForward(TEXT_QUERY_MAX), client.getBackward(TEXT_QUERY_MAX)])
+      .then((texts: string[]): Promise<boolean[]> => {
+        if (!currentDeleteClient(client, serial, repeatSerial)) {
+          return Promise.resolve<boolean[]>([]);
+        }
+        const before = texts[0];
+        const after = texts[1];
+        recordEdit('delete', after, true);
+        recordEdit('delete', before, false);
+        const deletions: Promise<boolean>[] = [];
+        if (before.length > 0) {
+          deletions.push(client.deleteForward(before.length));
+        }
+        if (after.length > 0) {
+          deletions.push(client.deleteBackward(after.length));
+        }
+        return Promise.all<boolean>(deletions);
+      })
+      .then((results: boolean[]): void => {
+        if (results.indexOf(false) >= 0) {
+          hilog.warn(DOMAIN, TAG, 'clearAllText deletion returned false');
+        }
+      })
+      .catch((e: BusinessError): void => {
+        hilog.warn(DOMAIN, TAG, 'clearAllText failed: %{public}s', JSON.stringify(e));
+      });
+  } catch (e) {
+    hilog.warn(DOMAIN, TAG, 'clearAllText threw: %{public}s', JSON.stringify(e));
+  }
 }
 
 /** 仅清空编码缓冲区 */
 export function clearBuffer(): void {
+  clearReverseLookup();
   engine.clear();
   hideCandidatePanel();
   notifyUI();
@@ -894,12 +1095,58 @@ function selectionIndexFor(text: string): number {
   return -1;
 }
 
+function startPinyinReverse(): void {
+  const mode = getTableMode();
+  if (englishMode || (mode !== 'tiger' && mode !== 'tigress')) {
+    return;
+  }
+  engine.clear();
+  reverseLookup = true;
+  reverseBuffer = '';
+  reverseCandidates = [];
+  hideCandidatePanel();
+  notifyUI();
+}
+
+function updateReverseCandidates(): void {
+  if (reverseBuffer.length === 0) {
+    reverseCandidates = [];
+    return;
+  }
+  const exact = lookupPinyinByCode(reverseBuffer);
+  const prefix = lookupPinyinByPrefix(reverseBuffer);
+  const seen = new Set<string>(exact);
+  const result = exact.slice();
+  for (const text of prefix) {
+    if (!seen.has(text)) {
+      seen.add(text);
+      result.push(text);
+    }
+  }
+  reverseCandidates = result;
+}
+
+function commitReverseCandidate(text: string): void {
+  safeInsertText(text);
+  clearReverseLookup();
+  engine.clear();
+  hideCandidatePanel();
+  notifyUI();
+}
+
 /** 输入字母：只更新引擎，不插入输入框 */
 export function inputLetter(letter: string): void {
   inputLetterWithExtraCandidates(letter, []);
 }
 
 export function inputLetterWithExtraCandidates(letter: string, extraCandidates: string[]): void {
+  if (reverseLookup) {
+    reverseBuffer += letter.toLowerCase();
+    updateReverseCandidates();
+    updateCandidatePanelVisibility();
+    notifyUI();
+    return;
+  }
   const mode = getTableMode();
   const isShapeMode = (mode === 'tiger' || mode === 'tigress');
 
@@ -933,6 +1180,17 @@ export function inputLetterWithExtraCandidates(letter: string, extraCandidates: 
 
 /** 退格：缓冲区有内容→缩短编码，为空→删除已上屏的一个字符（增补平面字符整体删除） */
 export function inputBackspace(): void {
+  if (reverseLookup) {
+    if (reverseBuffer.length > 0) {
+      reverseBuffer = reverseBuffer.slice(0, -1);
+      updateReverseCandidates();
+    } else {
+      clearReverseLookup();
+    }
+    updateCandidatePanelVisibility();
+    notifyUI();
+    return;
+  }
   if (engine.getBuffer().length > 0) {
     engine.backspace();
   } else {
@@ -944,6 +1202,12 @@ export function inputBackspace(): void {
 
 /** 空格/虎码：有候选→上屏第一候选，无候选→插入空格 */
 export function inputSpaceOrCommit(): void {
+  if (reverseLookup) {
+    if (reverseCandidates.length > 0) {
+      commitReverseCandidate(reverseCandidates[0]);
+    }
+    return;
+  }
   const candidates = engine.getCandidates();
   const codeLen = engine.getBuffer().length;
 
@@ -960,6 +1224,10 @@ export function inputSpaceOrCommit(): void {
 
 /** 点击候选：上屏选中字词 */
 export function inputSelectCandidate(ch: string): void {
+  if (reverseLookup) {
+    commitReverseCandidate(ch);
+    return;
+  }
   safeInsertText(ch);
   engine.clear();
   hideCandidatePanel();
@@ -968,6 +1236,15 @@ export function inputSelectCandidate(ch: string): void {
 
 /** Shift/回车：编码字母作为普通文本上屏 */
 export function inputCommitRaw(): void {
+  if (reverseLookup) {
+    const raw = `*${reverseBuffer}`;
+    clearReverseLookup();
+    engine.clear();
+    hideCandidatePanel();
+    safeInsertText(raw);
+    notifyUI();
+    return;
+  }
   const buf = engine.getBuffer();
   if (buf.length > 0) {
     safeInsertText(buf);
@@ -979,6 +1256,9 @@ export function inputCommitRaw(): void {
 
 /** 中文逗号：有编码→先上屏再插入逗号 */
 export function inputComma(): void {
+  if (reverseLookup) {
+    inputCommitRaw();
+  }
   const buf = engine.getBuffer();
   if (buf.length > 0) {
     safeInsertText(buf);
@@ -991,6 +1271,9 @@ export function inputComma(): void {
 
 /** 中文句号：有编码→先上屏再插入句号 */
 export function inputPeriod(): void {
+  if (reverseLookup) {
+    inputCommitRaw();
+  }
   const buf = engine.getBuffer();
   if (buf.length > 0) {
     safeInsertText(buf);
@@ -1003,6 +1286,7 @@ export function inputPeriod(): void {
 
 /** 清空编码缓冲区 */
 export function inputClear(): void {
+  clearReverseLookup();
   engine.clear();
   hideCandidatePanel();
   notifyUI();
@@ -1010,6 +1294,10 @@ export function inputClear(): void {
 
 /** 中文模式回车：有编码→只上屏不发送 Enter；无编码→发送 Enter 事件 */
 export function inputReturn(): void {
+  if (reverseLookup) {
+    inputCommitRaw();
+    return;
+  }
   const buf = engine.getBuffer();
   if (buf.length > 0) {
     safeInsertText(buf);
@@ -1028,6 +1316,7 @@ export function inputReturn(): void {
 
 /** 收起键盘并清除未上屏状态 */
 export function hideKeyboard(): void {
+  clearReverseLookup();
   engine.clear();
   hideCandidatePanel();
   notifyUI();

@@ -1,5 +1,5 @@
 import {
-  getCandidates, getBuffer, isEnglishMode, inputSelectCandidate,
+  getCandidates, getCandidateDisplay, getBuffer, isEnglishMode, inputSelectCandidate,
   refreshInputState, subscribeRefresh
 } from '../common/InputState';
 import { triggerKeyHaptic } from '../inputmethod/InputMethodService';
@@ -65,7 +65,7 @@ struct PhysicalKeyboardStatusBar {
             ForEach(this.candidates, (ch: string, idx: number) => {
               Text(this.getSelectLabel(idx))
                 .fontSize(11).fontColor($r('app.color.color_text_light')).margin({ right: 1 })
-              Text(ch)
+              Text(getCandidateDisplay(ch))
                 .fontSize(20).fontColor($r('app.color.color_candidate_text'))
                 .fontFamily(FONT_TEXT)
                 .padding({ left: 4, right: 10, top: 3, bottom: 3 })

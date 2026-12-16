@@ -4,7 +4,7 @@ import {
 } from '../common/LayoutMetrics';
 import { getLayoutOptions, loadLayoutOptions, subscribeLayoutOptions } from '../common/LayoutSettings';
 import {
-  subscribeRefresh, refreshInputState, isEnglishMode, getBuffer, getEditorInputPattern
+  subscribeRefresh, refreshInputState, isEnglishMode, getBuffer, getEditorInputPattern, applyEditorInputPattern
 } from '../common/InputState';
 import { getTableMode, useTable } from '../common/CodeTable';
 import { clearClipboardHistory } from '../common/ClipboardHistory';
@@ -17,12 +17,10 @@ import { ClipboardWindow } from '../keyboard/ClipboardWindow';
 import { TextEditWindow } from '../keyboard/TextEditWindow';
 import { ExpandedCandidateWindow } from '../keyboard/ExpandedCandidateWindow';
 import { hilog } from '@kit.PerformanceAnalysisKit';
+import { inputMethodEngine } from '@kit.IMEKit';
 
 /** 窗口切换动画时长（ms），对应 InputWindowManager 的 TransitionSet 时长 */
 const WINDOW_ANIMATION_MS = 100;
-/** 编辑框输入类型中的数字类 */
-const INPUT_PATTERN_NUMBER = 1;
-const INPUT_PATTERN_NUMBER_DECIMAL = 6;
 /** 最近使用页的分类下标（第 0 个分类） */
 const RECENT_CATEGORY = 0;
 /** 符号选择器默认打开最近使用之后的第 1 个分类 */
@@ -63,6 +61,7 @@ struct KeyboardPage {
   private areaH: number = 0;
   private density: number = 0;
   private fontRegistered: boolean = false;
+  private editorAttributeCallback: ((attr: inputMethodEngine.EditorAttribute) => void) | null = null;
 
   aboutToAppear(): void {
     const hostContext = this.getUIContext().getHostContext();
@@ -100,6 +99,7 @@ struct KeyboardPage {
         this.attachWindow('keyboard');
       }
     });
+    this.initEditorAttributeListener();
     refreshInputState();
   }
 
@@ -111,6 +111,10 @@ struct KeyboardPage {
     if (this.refreshUnsubscribe) {
       this.refreshUnsubscribe();
       this.refreshUnsubscribe = null;
+    }
+    if (this.editorAttributeCallback) {
+      inputMethodEngine.getKeyboardDelegate().off('editorAttributeChanged', this.editorAttributeCallback);
+      this.editorAttributeCallback = null;
     }
   }
 
@@ -144,13 +148,30 @@ struct KeyboardPage {
     }
   }
 
+  private applyInputPattern(pattern: number): void {
+    hilog.info(0x0001, 'KeyboardPage', 'Input pattern: %{public}d', pattern);
+    applyEditorInputPattern(pattern);
+    this.keyboardLayout = pattern === inputMethodEngine.PATTERN_NUMBER ||
+      pattern === inputMethodEngine.PATTERN_NUMBER_DECIMAL ? 'number' : 'text';
+    this.attachWindow('keyboard');
+  }
+
   /** 开始输入：按编辑框类型选择布局并回到键盘窗口 */
   private resetForInputStart(): void {
     getEditorInputPattern().then((pattern: number) => {
-      this.keyboardLayout = pattern === INPUT_PATTERN_NUMBER || pattern === INPUT_PATTERN_NUMBER_DECIMAL
-        ? 'number' : 'text';
-      this.attachWindow('keyboard');
+      this.applyInputPattern(pattern);
     });
+  }
+
+  private initEditorAttributeListener(): void {
+    try {
+      this.editorAttributeCallback = (attr: inputMethodEngine.EditorAttribute): void => {
+        this.applyInputPattern(attr.inputPattern);
+      };
+      inputMethodEngine.getKeyboardDelegate().on('editorAttributeChanged', this.editorAttributeCallback);
+    } catch (e) {
+      hilog.warn(0x0001, 'KeyboardPage', 'editorAttributeChanged subscription failed: %{public}s', JSON.stringify(e));
+    }
   }
 
   /** 当前窗口若是选择器，返回其类型 */

@@ -20,6 +20,8 @@ const LETTER_EXTRA_PAD_VP = 2;
 const IMAGE_TEXT_EXTRA_PAD_VP = 4;
 /** imageText 按键（逗号键）上方图标的字号（vp） */
 const IMAGE_TEXT_ICON_VP = 12;
+/** 退格键上滑清空的触发距离（vp），与副键滑动分开判定 */
+const CLEAR_SWIPE_THRESHOLD_VP = 20;
 /** 退格键上滑清空时预览气泡里的文字 */
 const CLEAR_PREVIEW_TEXT = '清空';
 
@@ -128,10 +130,11 @@ export struct KeyCell {
   private gestureConsumed: boolean = false;
   private lastX: number = 0;
   private lastY: number = 0;
+  private startY: number = 0;
+  private verticalDistance: number = 0;
   private unconsumedX: number = 0;
   private unconsumedY: number = 0;
   private totalX: number = 0;
-  private totalY: number = 0;
   private longPressTimer: number = -1;
   private repeatDelayTimer: number = -1;
   private repeatTimer: number = -1;
@@ -231,22 +234,31 @@ export struct KeyCell {
     return DISABLED_SWIPE_THRESHOLD_VP * this.geo.density;
   }
 
-  /** 纵向滑动阈值（px）：副键与清空滑动为 36vp，其余不判定 */
+  /** 纵向滑动阈值（px）：清空为 20vp，副键为 36vp，其余不判定 */
   private thresholdY(): number {
-    if (this.swipeSymbolEnabled || this.swipeClearEnabled) {
+    if (this.swipeClearEnabled) {
+      return CLEAR_SWIPE_THRESHOLD_VP * this.geo.density;
+    }
+    if (this.swipeSymbolEnabled) {
       return this.geo.swipeSymbolThreshold;
     }
     return DISABLED_SWIPE_THRESHOLD_VP * this.geo.density;
   }
 
-  /** 副键滑动已触发：方向取自设置（下滑 totalY 为正，上滑为负） */
+  /** 副键滑动已触发：直接使用按下位置到当前位置的距离，方向取自设置 */
   private symbolSwipeActive(): boolean {
-    return this.swipeSymbolEnabled && this.hint.length > 0 && this.totalY * this.geo.swipeSymbolSign > 0;
+    return this.swipeSymbolEnabled && this.hint.length > 0 &&
+      this.verticalDistance * this.geo.swipeSymbolSign >= this.geo.swipeSymbolThreshold;
   }
 
-  /** 上滑清空已触发 */
+  /** 上滑清空独立判定，与副键方向和累计次数无关 */
   private clearSwipeActive(): boolean {
-    return this.swipeClearEnabled && this.totalY < 0;
+    return this.swipeClearEnabled && this.verticalDistance <= -CLEAR_SWIPE_THRESHOLD_VP * this.geo.density;
+  }
+
+  /** 任意方向的纵向滑动都阻止松开时再次触发主键点击 */
+  private verticalSwipeTriggered(): boolean {
+    return (this.swipeSymbolEnabled || this.swipeClearEnabled) && Math.abs(this.verticalDistance) >= this.thresholdY();
   }
 
   /** 滑动过程中预览气泡显示的内容：副键、清空或空字符串 */
@@ -309,16 +321,13 @@ export struct KeyCell {
         this.swipeRepeatTriggered = true;
       }
       this.cancelLongPress();
-      if (!this.repeatStarted) {
-        this.cancelRepeatTimers();
-      }
+      this.cancelRepeatTimers();
     }
     if (xAxis) {
       this.unconsumedX = remains;
       this.totalX += count;
     } else {
       this.unconsumedY = remains;
-      this.totalY += count;
     }
     return count;
   }
@@ -331,7 +340,8 @@ export struct KeyCell {
     this.unconsumedX = 0;
     this.unconsumedY = 0;
     this.totalX = 0;
-    this.totalY = 0;
+    this.startY = 0;
+    this.verticalDistance = 0;
     this.gestureConsumed = false;
   }
 
@@ -387,7 +397,7 @@ export struct KeyCell {
     const g = this.geo;
     const isMenu = mode === 'menu';
     const items = isMenu ? this.menuItems : this.popupItems;
-    const keyW = isMenu ? g.menuKeySize : g.popupW;
+    const keyW = isMenu ? g.menuKeySize : (mode === 'preview' && this.clearSwipeActive() ? 2 * g.popupW : g.popupW);
     const keyH = isMenu ? g.menuKeySize : g.popupKeyH;
     let rowCount = 1;
     // 预览气泡只有一个单元；菜单一行放完全部项；弹出网格每行最多 5 项
@@ -640,6 +650,7 @@ export struct KeyCell {
       this.pressed = true;
       this.lastX = touch.x;
       this.lastY = touch.y;
+      this.startY = touch.y;
       triggerHaptic('press');
       if (this.previewEnabled) {
         this.showPreview(this.label);
@@ -671,9 +682,10 @@ export struct KeyCell {
           this.pressed = false;
         }
       }
-      if (!this.swipeEnabled() || this.longPressTriggered || this.repeatStarted) {
+      if (!this.swipeEnabled() || this.longPressTriggered || (this.repeatStarted && !this.swipeClearEnabled)) {
         return;
       }
+      this.verticalDistance = (touch.y - this.startY) * this.geo.density;
       const countX = this.consumeSwipe((touch.x - this.lastX) * this.geo.density, true);
       this.consumeSwipe((touch.y - this.lastY) * this.geo.density, false);
       this.handleGestureMove(touch.x * this.geo.density, touch.y * this.geo.density, countX);
@@ -687,10 +699,11 @@ export struct KeyCell {
       this.pressed = false;
       if (event.type === TouchType.Up) {
         triggerHaptic('keyUp');
+        this.verticalDistance = (touch.y - this.startY) * this.geo.density;
       }
       this.handleGestureUp();
       const shouldClick = event.type === TouchType.Up && !(this.touchMovedOutside || this.longPressTriggered ||
-        this.repeatStarted || this.swipeRepeatTriggered || this.gestureConsumed);
+        this.repeatStarted || this.swipeRepeatTriggered || this.verticalSwipeTriggered() || this.gestureConsumed);
       this.resetState();
       this.dismissPopup();
       if (shouldClick) {
@@ -831,7 +844,8 @@ export struct KeyCell {
     Text(this.previewText)
       .fontSize(px(this.geo.popupFont)).fontColor($r('app.color.kb_text')).fontFamily(FONT_TEXT)
       .textAlign(TextAlign.Center)
-      .width(px(this.geo.popupW)).height(px(this.geo.popupKeyH))
+      .maxLines(1)
+      .width(px(this.popup.keyW)).height(px(this.geo.popupKeyH))
       .borderRadius(px(this.geo.popupRadius))
       .backgroundColor($r('app.color.kb_popup'))
       .shadow({ radius: 4, color: '#40000000', offsetX: 0, offsetY: 2 })

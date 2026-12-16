@@ -1,16 +1,16 @@
 import { KeyboardGeometry, WindowId, PickerKind, px } from '../common/LayoutMetrics';
 import {
   FONT_ICON, FONT_KEY, FONT_TEXT, ICON_ARROW_LEFT, ICON_CHEVRON_DOWN, ICON_CHEVRON_UP, ICON_CLIPBOARD,
-  ICON_CLOCK, ICON_HIDE_KEYBOARD, ICON_REDO, ICON_SETTINGS, ICON_TEXT_EDIT, ICON_UNDO
+  ICON_CLOCK, ICON_CLOSE, ICON_HIDE_KEYBOARD, ICON_REDO, ICON_SETTINGS, ICON_TEXT_EDIT, ICON_UNDO
 } from '../common/Fonts';
 import {
   subscribeRefresh, getCandidates, getBuffer, hideKeyboard, inputSelectCandidate,
-  inputDirectText, canUndo, canRedo, undoLastEdit, redoLastEdit
+  inputDirectText, canUndo, canRedo, undoLastEdit, redoLastEdit, getCandidateDisplay, isPinyinReverse
 } from '../common/InputState';
 import { pickerCategories, RECENT_CATEGORY_LABEL } from '../common/Symbols';
 import {
   subscribeUnreadClipboard, markPasteAuthorized, readCurrentPasteboard,
-  subscribeClipboardSuggestion, dismissClipboardSuggestion, CLIPBOARD_SUGGESTION_TIMEOUT_MS
+  subscribeClipboardSuggestion, dismissClipboardSuggestion, dismissClipboardPrompt, CLIPBOARD_SUGGESTION_TIMEOUT_MS
 } from '../common/ClipboardManager';
 import { clearClipboardHistory } from '../common/ClipboardHistory';
 import { triggerHaptic } from '../common/HapticSettings';
@@ -86,6 +86,7 @@ struct ToolButton {
       .fontFamily(this.isIcon ? FONT_ICON : FONT_KEY)
       .fontColor(this.color())
       .textAlign(TextAlign.Center)
+      .maxLines(1)
       .width(px(this.widthPx())).height(px(this.geo.btnSize))
       .padding({ left: px(this.textPaddingX()), right: px(this.textPaddingX()) })
       .borderRadius(px(this.geo.btnSize / 2))
@@ -170,9 +171,11 @@ export struct TopBar {
   @State suggestion: string = '';
   @State undoable: boolean = false;
   @State redoable: boolean = false;
+  @State reverseMode: boolean = false;
   /** 清空剪贴板需要连续点击两次：第一次进入待确认状态 */
   @State clearArmed: boolean = false;
   private toolbarDefault: boolean = false;
+  private pasteToolbarState: boolean | null = null;
   private suggestionTimer: number = -1;
   private clearTimer: number = -1;
   private unsubscribeRefresh: (() => void) | null = null;
@@ -183,14 +186,17 @@ export struct TopBar {
     this.toolbarDefault = this.geo.toolbarExpanded;
     this.toolbarShown = this.toolbarDefault;
     this.menuAngle = this.toolbarShown ? 90 : -90;
+    this.reverseMode = isPinyinReverse();
     this.unsubscribeRefresh = subscribeRefresh(() => {
       this.codeBuffer = getBuffer();
       this.candidates = getCandidates();
       this.undoable = canUndo();
       this.redoable = canRedo();
+      this.reverseMode = isPinyinReverse();
+      this.applyUnread(this.unread);
     });
     this.unsubscribeUnread = subscribeUnreadClipboard((hasNew: boolean) => {
-      this.unread = hasNew;
+      this.applyUnread(hasNew);
     });
     this.unsubscribeSuggestion = subscribeClipboardSuggestion((text: string) => {
       this.applySuggestion(text);
@@ -217,16 +223,45 @@ export struct TopBar {
     }
   }
 
+  private setToolbarState(shown: boolean): void {
+    this.toolbarShown = shown;
+    this.menuAngle = shown ? 90 : -90;
+  }
+
+  /** 未读粘贴按钮强制收起工具栏，处理完成后恢复用户之前的状态 */
+  private applyUnread(hasNew: boolean): void {
+    if (hasNew) {
+      if (this.pasteToolbarState === null) {
+        this.pasteToolbarState = this.toolbarShown;
+      }
+      this.setToolbarState(false);
+    } else if (this.pasteToolbarState !== null) {
+      const restore = this.pasteToolbarState;
+      this.pasteToolbarState = null;
+      this.setToolbarState(restore);
+    }
+    this.unread = hasNew;
+  }
+
   /** 设置里的“默认展开工具栏”变化时同步到当前状态 */
   private onGeoChange(): void {
     if (this.geo.toolbarExpanded !== this.toolbarDefault) {
       this.toolbarDefault = this.geo.toolbarExpanded;
-      this.toolbarShown = this.toolbarDefault;
-      this.menuAngle = this.toolbarShown ? 90 : -90;
+      if (this.unread) {
+        this.pasteToolbarState = this.toolbarDefault;
+        this.setToolbarState(false);
+      } else {
+        this.pasteToolbarState = null;
+        this.setToolbarState(this.toolbarDefault);
+      }
     }
   }
 
   /** 清空剪贴板：第一次点击变为待确认，3 秒内再次点击才执行 */
+  private clearButtonWidth(): number {
+    return Math.round((this.clearArmed ? 88 : 56) * this.geo.density);
+  }
+
   private tapClear(): void {
     if (this.clearArmed) {
       clearTimeout(this.clearTimer);
@@ -275,16 +310,16 @@ export struct TopBar {
 
   /** 收起状态下中间区域的显示内容 */
   private idleBody(): string {
-    if (this.suggestion.length > 0) {
-      return 'suggestion';
+    if (this.unread) {
+      return 'paste';
     }
-    return this.unread ? 'paste' : 'empty';
+    return this.suggestion.length > 0 ? 'suggestion' : 'empty';
   }
 
   private toggleToolbar(): void {
+    this.pasteToolbarState = null;
     this.getUIContext().animateTo({ duration: IDLE_ANIMATION_MS, curve: Curve.EaseInOut }, () => {
-      this.toolbarShown = !this.toolbarShown;
-      this.menuAngle = this.toolbarShown ? 90 : -90;
+      this.setToolbarState(!this.toolbarShown);
     });
   }
 
@@ -429,6 +464,10 @@ export struct TopBar {
       Text(this.pillText())
         .fontSize(px(this.pillFont())).fontColor($r('app.color.kb_text_second'))
         .fontFamily(this.pillFontFamily())
+        .decoration({
+          type: this.reverseMode ? TextDecorationType.Underline : TextDecorationType.None,
+          color: $r('app.color.kb_text_second')
+        })
         .maxLines(1)
     }
     .height(px(this.pillHeight()))
@@ -445,7 +484,7 @@ export struct TopBar {
       Column()
         .width(px(this.geo.dividerW)).height('60%')
         .backgroundColor($r('app.color.kb_divider'))
-      Text(ch)
+      Text(getCandidateDisplay(ch))
         .fontSize(px(this.geo.candFont)).fontColor($r('app.color.kb_text')).fontFamily(FONT_TEXT)
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -557,6 +596,7 @@ export struct TopBar {
           geo: this.geo,
           label: this.clearArmed ? '确定清空' : '清空',
           isIcon: false,
+          buttonWidth: this.clearButtonWidth(),
           onTap: () => {
             this.tapClear();
           }
@@ -612,32 +652,52 @@ export struct TopBar {
       Stack({ alignContent: Alignment.Center }) {
         if (this.idleBody() === 'suggestion') {
           Row() {
-            Text(ICON_CLIPBOARD)
-              .fontSize(px(Math.round(this.geo.iconFont * 0.8))).fontFamily(FONT_ICON)
-              .fontColor($r('app.color.kb_text_second'))
-            Text(this.suggestion)
-              .fontSize(px(this.geo.barTextFont)).fontColor($r('app.color.kb_text_second')).fontFamily(FONT_TEXT)
-              .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-              .constraintSize({ maxWidth: px(Math.round(120 * this.geo.density)) })
-              .margin({ left: px(Math.round(4 * this.geo.density)) })
+            Row() {
+              Text(ICON_CLIPBOARD)
+                .fontSize(px(Math.round(this.geo.iconFont * 0.8))).fontFamily(FONT_ICON)
+                .fontColor($r('app.color.kb_text_second'))
+              Text(this.suggestion)
+                .fontSize(px(this.geo.barTextFont)).fontColor($r('app.color.kb_text_second')).fontFamily(FONT_TEXT)
+                .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+                .constraintSize({ maxWidth: px(Math.round(120 * this.geo.density)) })
+                .margin({ left: px(Math.round(4 * this.geo.density)) })
+            }
+            .height(px(this.geo.btnSize))
+            .padding({ left: px(Math.round(4 * this.geo.density)), right: px(Math.round(4 * this.geo.density)) })
+            .onClick(() => {
+              this.pasteSuggestion();
+            })
+            ToolButton({
+              geo: this.geo,
+              label: ICON_CLOSE,
+              onTap: () => {
+                dismissClipboardPrompt();
+              }
+            })
           }
           .height(px(this.geo.btnSize))
-          .padding({ left: px(Math.round(4 * this.geo.density)), right: px(Math.round(4 * this.geo.density)) })
           .borderRadius(px(this.geo.btnSize / 2))
           .backgroundColor($r('app.color.kb_bg'))
-          .onClick(() => {
-            this.pasteSuggestion();
-          })
         } else if (this.idleBody() === 'paste') {
           // 有新的复制内容但尚未读取：粘贴控件读取并上屏。
           // 高度、宽度、字号保持控件按内容自适应的默认值：文字显示不完整时系统不授权
-          PasteButton({ icon: PasteIconStyle.LINES, text: PasteDescription.PASTE, buttonType: ButtonType.Capsule })
-            .fontColor($r('app.color.kb_text'))
-            .iconColor($r('app.color.kb_text'))
-            .backgroundColor($r('app.color.kb_bg'))
-            .onClick((_event: ClickEvent, result: PasteButtonOnClickResult, error?: BusinessError<void>) => {
-              this.handlePaste(result, error);
+          Row() {
+            PasteButton({ icon: PasteIconStyle.LINES, text: PasteDescription.PASTE, buttonType: ButtonType.Capsule })
+              .fontColor($r('app.color.kb_text'))
+              .iconColor($r('app.color.kb_text'))
+              .backgroundColor($r('app.color.kb_bg'))
+              .onClick((_event: ClickEvent, result: PasteButtonOnClickResult, error?: BusinessError<void>) => {
+                this.handlePaste(result, error);
+              })
+            ToolButton({
+              geo: this.geo,
+              label: ICON_CLOSE,
+              onTap: () => {
+                dismissClipboardPrompt();
+              }
             })
+          }
+          .height(px(this.geo.btnSize))
         }
       }
       .layoutWeight(1)

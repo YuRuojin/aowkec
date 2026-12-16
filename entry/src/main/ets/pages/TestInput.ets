@@ -41,7 +41,7 @@ struct TestInput {
 
       // 输入区域
       Column() {
-        Text('点击下方输入框，切换至虎码输入法开始测试')
+        Text('点击下方输入框，切换至嗷呜码键盘开始测试')
           .fontSize(13)
           .fontColor($r('app.color.color_text_tertiary'))
           .margin({ bottom: 16 })

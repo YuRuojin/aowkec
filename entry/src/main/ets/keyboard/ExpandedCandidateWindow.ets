@@ -1,5 +1,5 @@
 import { KeyboardGeometry, px } from '../common/LayoutMetrics';
-import { getCandidates, inputSelectCandidate, subscribeRefresh } from '../common/InputState';
+import { getCandidates, getCandidateDisplay, inputSelectCandidate, subscribeRefresh } from '../common/InputState';
 import { FONT_TEXT } from '../common/Fonts';
 import { triggerHaptic } from '../common/HapticSettings';
 
@@ -43,7 +43,7 @@ export struct ExpandedCandidateWindow {
         ListItem() {
           Row() {
             ForEach(row, (ch: string, col: number) => {
-              Text(ch)
+              Text(getCandidateDisplay(ch))
                 .fontSize(px(this.geo.candFont)).fontColor($r('app.color.kb_text')).fontFamily(FONT_TEXT)
                 .textAlign(TextAlign.Center).maxLines(1)
                 .textOverflow({ overflow: TextOverflow.Ellipsis })

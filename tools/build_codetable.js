@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 /**
- * Build compact HarmonyOS rawfile code tables from the bundled Rime/fcitx5 data.
+ * Build compact HarmonyOS rawfile code tables from official Fcitx5 and Pinyin data.
  *
- * Source priority:
- *   1. Rime tiger/tigress dictionaries and imported tigress_ci tables.
- *   2. fcitx5 tables fill codes that are missing from Rime.
+ * Input format:
+ *   [Data]
+ *   code<TAB>candidate
  *
  * Output format:
  *   code<TAB>candidate1 candidate2 ...
@@ -15,47 +15,22 @@ const path = require('node:path');
 
 const ROOT = path.resolve(__dirname, '..');
 const RAW_DIR = path.join(ROOT, 'entry', 'src', 'main', 'resources', 'rawfile');
-const RIME_DIR = path.join(ROOT, 'other', 'rime');
-const FCITX_DIR = path.join(ROOT, 'other', 'fcitx5');
+const FCITX_DIR = path.join(ROOT, 'other', '虎码官方版2026_08_15', 'publish', 'fcitx5');
+const RIME_DIR = path.join(ROOT, 'other', '虎码官方版2026_08_15', 'publish', 'rime');
 
-const CODE_RE = /^[a-z]{1,4}$/;
+const CODE_RE = /^[a-z]+$/;
 const MAX_CODE_LEN = 4;
 
 function readUtf8(filePath) {
   return fs.readFileSync(filePath, 'utf-8').replace(/^\uFEFF/, '');
 }
 
-function extractRimeColumns(lines) {
-  const columns = [];
-  let inColumns = false;
-
-  for (const rawLine of lines) {
-    const line = rawLine.replace(/\r$/, '');
-    const trimmed = line.trim();
-    if (trimmed === 'columns:') {
-      inColumns = true;
-      continue;
-    }
-    if (!inColumns) continue;
-
-    const match = trimmed.match(/^-\s+([A-Za-z_][\w-]*)$/);
-    if (match) {
-      columns.push(match[1]);
-      continue;
-    }
-    if (trimmed === '' || trimmed.startsWith('#')) continue;
-    break;
-  }
-
-  return columns;
-}
-
 function normalizeText(text) {
   return text.trim().replace(/\s+/g, '');
 }
 
-function addCandidate(map, code, text, weight, sourceRank, order) {
-  if (!CODE_RE.test(code) || code.length > MAX_CODE_LEN) return;
+function addCandidate(map, code, text, order, weight = 0, maxCodeLength = MAX_CODE_LEN) {
+  if (!CODE_RE.test(code) || code.length > maxCodeLength) return;
   const normalized = normalizeText(text);
   if (normalized.length === 0) return;
   if (normalized.includes('\uFFFD')) return;
@@ -65,65 +40,17 @@ function addCandidate(map, code, text, weight, sourceRank, order) {
     bucket = new Map();
     map.set(code, bucket);
   }
-
   const old = bucket.get(normalized);
-  const item = {
-    text: normalized,
-    weight,
-    sourceRank,
-    order,
-  };
-
-  if (!old
-    || sourceRank < old.sourceRank
-    || (sourceRank === old.sourceRank && weight > old.weight)
-    || (sourceRank === old.sourceRank && weight === old.weight && order < old.order)) {
-    bucket.set(normalized, item);
+  if (!old || weight > old.weight || (weight === old.weight && order < old.order)) {
+    bucket.set(normalized, { text: normalized, order, weight });
   }
 }
 
-function parseRimeDict(filePath, map, sourceRank) {
-  const lines = readUtf8(filePath).split('\n');
-  const columns = extractRimeColumns(lines);
-  const textIndex = columns.indexOf('text');
-  const codeIndex = columns.indexOf('code');
-  const weightIndex = columns.indexOf('weight');
-  if (textIndex < 0 || codeIndex < 0) {
-    throw new Error(`Rime dict ${filePath} has no text/code columns`);
-  }
-
-  let inData = false;
-  let count = 0;
-  let order = sourceRank * 100000000;
-
-  for (const rawLine of lines) {
-    const line = rawLine.replace(/\r$/, '');
-    const trimmed = line.trim();
-    if (!inData) {
-      if (trimmed === '...') inData = true;
-      continue;
-    }
-    if (trimmed === '' || trimmed.startsWith('#')) continue;
-
-    const parts = line.split('\t');
-    if (parts.length <= Math.max(textIndex, codeIndex)) continue;
-
-    const text = parts[textIndex] || '';
-    const code = (parts[codeIndex] || '').trim().toLowerCase();
-    const weightRaw = weightIndex >= 0 ? Number(parts[weightIndex]) : 0;
-    const weight = Number.isFinite(weightRaw) ? weightRaw : 0;
-    addCandidate(map, code, text, weight, sourceRank, order++);
-    count++;
-  }
-
-  return count;
-}
-
-function parseFcitxTable(filePath, map, sourceRank) {
+function parseTextTable(filePath, map) {
   const lines = readUtf8(filePath).split('\n');
   let inData = false;
   let count = 0;
-  let order = sourceRank * 100000000;
+  let order = 0;
 
   for (const rawLine of lines) {
     const line = rawLine.replace(/\r$/, '');
@@ -139,14 +66,54 @@ function parseFcitxTable(filePath, map, sourceRank) {
     if (tabIdx < 0) continue;
     const code = line.slice(0, tabIdx).trim().toLowerCase();
     const text = line.slice(tabIdx + 1);
-    addCandidate(map, code, text, 0, sourceRank, order++);
+    addCandidate(map, code, text, order++);
     count++;
   }
 
+  if (!inData) {
+    throw new Error(`Text table ${filePath} has no [Data] section`);
+  }
+  if (count === 0 || map.size === 0) {
+    throw new Error(`Text table ${filePath} has no valid rows`);
+  }
   return count;
 }
 
-function writeRawTable(map, outPath) {
+function parsePinyinDict(filePath, map) {
+  const lines = readUtf8(filePath).split('\n');
+  let inData = false;
+  let count = 0;
+  let order = 0;
+
+  for (const rawLine of lines) {
+    const line = rawLine.replace(/\r$/, '');
+    const trimmed = line.trim();
+    if (!inData) {
+      if (trimmed === '...') inData = true;
+      continue;
+    }
+    if (trimmed === '' || trimmed.startsWith('#')) continue;
+
+    const parts = line.split('\t');
+    if (parts.length < 2) continue;
+    const text = parts[0];
+    const code = parts[1].trim().toLowerCase().replace(/\s+/g, '');
+    const weightRaw = parts.length > 2 ? Number(parts[2]) : 0;
+    const weight = Number.isFinite(weightRaw) ? weightRaw : 0;
+    addCandidate(map, code, text, order++, weight, 64);
+    count++;
+  }
+
+  if (!inData) {
+    throw new Error(`Pinyin dict ${filePath} has no data start marker`);
+  }
+  if (count === 0 || map.size === 0) {
+    throw new Error(`Pinyin dict ${filePath} has no valid rows`);
+  }
+  return count;
+}
+
+function writeRawTable(map, outPath, sortByWeight = false) {
   const codes = Array.from(map.keys()).sort();
   const lines = [];
   let candidateCount = 0;
@@ -155,8 +122,7 @@ function writeRawTable(map, outPath) {
   for (const code of codes) {
     const bucket = map.get(code);
     const items = Array.from(bucket.values()).sort((a, b) => {
-      if (a.sourceRank !== b.sourceRank) return a.sourceRank - b.sourceRank;
-      if (b.weight !== a.weight) return b.weight - a.weight;
+      if (sortByWeight && a.weight !== b.weight) return b.weight - a.weight;
       return a.order - b.order;
     });
     if (items.length > 1) duplicateCodeCount++;
@@ -175,39 +141,31 @@ function writeRawTable(map, outPath) {
   };
 }
 
-function buildTiger() {
+function buildTable(sourceName, outputName) {
   const table = new Map();
-  const sources = [
-    ['rime/tiger.dict.yaml', () => parseRimeDict(path.join(RIME_DIR, 'tiger.dict.yaml'), table, 0)],
-    ['fcitx5/fcitx5_单字.txt', () => parseFcitxTable(path.join(FCITX_DIR, 'fcitx5_单字.txt'), table, 10)],
-  ];
+  const sourcePath = path.join(FCITX_DIR, sourceName);
+  const count = parseTextTable(sourcePath, table);
+  console.log(`  ${sourceName}: ${count} rows`);
+  return writeRawTable(table, path.join(RAW_DIR, outputName));
+}
 
-  for (const [name, build] of sources) {
-    const count = build();
-    console.log(`  ${name}: ${count} rows`);
-  }
-
-  return writeRawTable(table, path.join(RAW_DIR, 'tiger.txt'));
+function buildTiger() {
+  return buildTable('fcitx5_单字.txt', 'tiger.txt');
 }
 
 function buildTigress() {
-  const table = new Map();
-  const sources = [
-    ['rime/tigress.dict.yaml', () => parseRimeDict(path.join(RIME_DIR, 'tigress.dict.yaml'), table, 0)],
-    ['rime/tigress_ci.dict.yaml', () => parseRimeDict(path.join(RIME_DIR, 'tigress_ci.dict.yaml'), table, 1)],
-    ['rime/tigress_simp_ci.dict.yaml', () => parseRimeDict(path.join(RIME_DIR, 'tigress_simp_ci.dict.yaml'), table, 2)],
-    ['fcitx5/fcitx5_字词.txt', () => parseFcitxTable(path.join(FCITX_DIR, 'fcitx5_字词.txt'), table, 10)],
-  ];
-
-  for (const [name, build] of sources) {
-    const count = build();
-    console.log(`  ${name}: ${count} rows`);
-  }
-
-  return writeRawTable(table, path.join(RAW_DIR, 'tigress.txt'));
+  return buildTable('fcitx5_字词.txt', 'tigress.txt');
 }
 
-console.log('Building tiger code tables from Rime first, fcitx5 as fallback.\n');
+function buildPinyin() {
+  const table = new Map();
+  const sourcePath = path.join(RIME_DIR, 'pinyin_simp.dict.yaml');
+  const count = parsePinyinDict(sourcePath, table);
+  console.log(`  pinyin_simp.dict.yaml: ${count} rows`);
+  return writeRawTable(table, path.join(RAW_DIR, 'pinyin.txt'), true);
+}
+
+console.log('Building tiger code tables from the official Fcitx5 text tables.\n');
 
 console.log('Tiger single-character table:');
 const tiger = buildTiger();
@@ -218,5 +176,10 @@ console.log('Tigress word table:');
 const tigress = buildTigress();
 console.log(`  output: ${tigress.codes} codes, ${tigress.candidates} candidates, ${tigress.sizeKB} KB`);
 console.log(`  multi-candidate codes: ${tigress.multiCandidateCodes}\n`);
+
+console.log('Pinyin table:');
+const pinyin = buildPinyin();
+console.log(`  output: ${pinyin.codes} codes, ${pinyin.candidates} candidates, ${pinyin.sizeKB} KB`);
+console.log(`  multi-candidate codes: ${pinyin.multiCandidateCodes}\n`);
 
 console.log('Done.');

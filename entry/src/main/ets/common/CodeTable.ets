@@ -5,6 +5,8 @@ export type TableMode = 'tiger' | 'tigress' | 'pinyin';
 let tableMode: TableMode = 'tiger';
 // 排序过的编码数组（供二分查找用）
 let sortedCodes: string[] = [];
+let sortedPinyinCodes: string[] = [];
+const singleCharTigerCodes: Map<string, string> = new Map<string, string>();
 
 function table(): Map<string, string[]> {
   switch (tableMode) {
@@ -31,9 +33,32 @@ function rebuildIndex(): void {
 export function useTable(mode: TableMode): void { tableMode = mode; rebuildIndex(); }
 export function getTableMode(): TableMode { return tableMode; }
 
+function rebuildPinyinIndex(): void {
+  sortedPinyinCodes = [];
+  const entries = getPinyinTable().entries();
+  let entry = entries.next();
+  while (!entry.done) {
+    sortedPinyinCodes.push(entry.value[0]);
+    entry = entries.next();
+  }
+  sortedPinyinCodes.sort();
+
+  singleCharTigerCodes.clear();
+  getTigerTable().forEach((words: string[], code: string) => {
+    for (const word of words) {
+      const firstPoint = word.codePointAt(0) ?? 0;
+      const single = firstPoint > 0xFFFF ? word.length === 2 : word.length === 1;
+      if (single && !singleCharTigerCodes.has(word)) {
+        singleCharTigerCodes.set(word, code);
+      }
+    }
+  });
+}
+
 /** 初始化索引（在 initTables 之后调用一次） */
 export function initIndex(): void {
   rebuildIndex();
+  rebuildPinyinIndex();
 }
 
 /** 精确匹配：O(1) */
@@ -47,18 +72,17 @@ export function lookupByCode(code: string): string[] {
  * @param prefix 编码前缀
  * @param limit  最多返回条数
  */
-export function lookupByPrefix(prefix: string, limit: number = 100): string[] {
-  if (prefix.length === 0 || sortedCodes.length === 0) return [];
+function lookupPrefixInTable(t: Map<string, string[]>, codes: string[], prefix: string, limit: number): string[] {
+  if (prefix.length === 0 || codes.length === 0) return [];
 
-  const t = table();
   const result: string[] = [];
 
   // 二分查找第一个 >= prefix 的编码
   let lo = 0;
-  let hi = sortedCodes.length;
+  let hi = codes.length;
   while (lo < hi) {
     const mid = (lo + hi) >>> 1;
-    if (sortedCodes[mid] < prefix) {
+    if (codes[mid] < prefix) {
       lo = mid + 1;
     } else {
       hi = mid;
@@ -66,8 +90,8 @@ export function lookupByPrefix(prefix: string, limit: number = 100): string[] {
   }
 
   // 从该位置向前收集匹配前缀的条目
-  for (let i = lo; i < sortedCodes.length && result.length < limit; i++) {
-    const code = sortedCodes[i];
+  for (let i = lo; i < codes.length && result.length < limit; i++) {
+    const code = codes[i];
     if (!code.startsWith(prefix)) break;
     const words = t.get(code);
     if (words) {
@@ -78,6 +102,24 @@ export function lookupByPrefix(prefix: string, limit: number = 100): string[] {
   }
 
   return result;
+}
+
+export function lookupByPrefix(prefix: string, limit: number = 100): string[] {
+  return lookupPrefixInTable(table(), sortedCodes, prefix, limit);
+}
+
+export function lookupPinyinByCode(code: string): string[] {
+  if (code.length === 0) return [];
+  return getPinyinTable().get(code) ?? [];
+}
+
+export function lookupPinyinByPrefix(prefix: string, limit: number = 100): string[] {
+  return lookupPrefixInTable(getPinyinTable(), sortedPinyinCodes, prefix, limit);
+}
+
+/** 单字反查候选旁显示的虎码；词组返回空字符串 */
+export function lookupTigerCode(text: string): string {
+  return singleCharTigerCodes.get(text) ?? '';
 }
 
 /**

@@ -21,6 +21,8 @@ let gLastSeenChangeCount: number = 0;
 const gUnreadListeners: UnreadListener[] = [];
 // 粘贴控件点击后的临时授权标记：授权持续到灭屏、应用切后台或退出，期间读取次数不限
 let gAuthorized: boolean = false;
+/** 用户关闭提示后，使已经开始的读取不再触发上屏或重新显示建议 */
+let gPromptGeneration: number = 0;
 
 /** 取出剪贴板数据里的纯文本：首选主文本，主条目不是纯文本时找第一个带纯文本的条目 */
 function plainTextOf(data: pasteboard.PasteData): string {
@@ -158,6 +160,7 @@ export function readCurrentPasteboard(): Promise<string> {
       return;
     }
     const systemPasteboard = gSystemPasteboard;
+    const promptGeneration = gPromptGeneration;
     systemPasteboard.getData().then((pasteData: pasteboard.PasteData) => {
       const text: string = plainTextOf(pasteData);
       try {
@@ -172,6 +175,12 @@ export function readCurrentPasteboard(): Promise<string> {
       }
       if (text.length > 0) {
         addClipboardItem(text, gLastSeenChangeCount);
+      }
+      if (promptGeneration !== gPromptGeneration) {
+        resolve('');
+        return;
+      }
+      if (text.length > 0) {
         showSuggestion(text);
       }
       resolve(text);
@@ -235,6 +244,24 @@ export function dismissClipboardSuggestion(): void {
   gSuggestion = '';
   gSuggestionShownAt = 0;
   notifySuggestion();
+}
+
+/** 关闭当前复制内容的粘贴提示；当前变化次数记为已处理，下一次复制时重新提示 */
+export function dismissClipboardPrompt(): void {
+  gPromptGeneration++;
+  if (gSystemPasteboard) {
+    try {
+      gLastSeenChangeCount = gSystemPasteboard.getChangeCount();
+      setStoredChangeCount(gLastSeenChangeCount);
+    } catch (e) {
+      hilog.warn(DOMAIN, TAG, 'Dismiss prompt failed: %{public}s', JSON.stringify(e));
+    }
+  }
+  if (gUnread) {
+    gUnread = false;
+    notifyUnread();
+  }
+  dismissClipboardSuggestion();
 }
 
 /** 订阅剪贴板建议（工具栏条空闲时显示最近一次读取到的文本），订阅时立即回调当前值 */

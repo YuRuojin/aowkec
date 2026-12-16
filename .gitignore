@@ -10,4 +10,18 @@
 /.bitfun/local.properties
 /.idea/
 /.cache/
-/.agents/
+/.agents/*
+!/.agents/notes/
+/dfx-reports/
+
+# 官方发布包只保留构建所需的三份码表
+/other/虎码官方版2026_08_15/*
+!/other/虎码官方版2026_08_15/publish/
+/other/虎码官方版2026_08_15/publish/*
+!/other/虎码官方版2026_08_15/publish/fcitx5/
+!/other/虎码官方版2026_08_15/publish/rime/
+/other/虎码官方版2026_08_15/publish/fcitx5/*
+!/other/虎码官方版2026_08_15/publish/fcitx5/fcitx5_单字.txt
+!/other/虎码官方版2026_08_15/publish/fcitx5/fcitx5_字词.txt
+/other/虎码官方版2026_08_15/publish/rime/*
+!/other/虎码官方版2026_08_15/publish/rime/pinyin_simp.dict.yaml

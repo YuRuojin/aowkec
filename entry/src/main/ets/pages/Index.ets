@@ -223,7 +223,7 @@ struct Index {
       Column() {
         // 标题栏
         Row() {
-          Text('虎码输入法')
+          Text('嗷呜码键盘')
             .fontSize(20)
             .fontWeight(FontWeight.Bold)
             .fontColor($r('app.color.color_text_primary'))
@@ -244,7 +244,7 @@ struct Index {
             .fontWeight(FontWeight.Bold)
             .fontColor(this.imeEnabled ? $r('app.color.color_success') : $r('app.color.color_warning'))
 
-          Text('请在系统设置中启用虎码输入法')
+          Text('请在系统设置中启用嗷呜码键盘')
             .fontSize(13)
             .fontColor($r('app.color.color_text_tertiary'))
             .margin({ top: 8 })
@@ -462,7 +462,7 @@ struct Index {
 
         // 使用说明
         SettingCard({ title: '使用说明' }) {
-          Text('1. 点击按钮进入系统输入法设置\n2. 选择启用虎码输入法\n3. 在输入框中切换至虎码\n4. 输入虎码编码即可输入汉字\n\n输入方案在本页的“输入方案”里切换。\n点击工具栏条左侧的 ∨ 展开工具栏：撤销、重做、文本编辑、剪贴板、设置。')
+          Text('1. 点击按钮进入系统输入法设置\n2. 选择启用嗷呜码键盘\n3. 在输入框中切换至虎码\n4. 输入虎码编码即可输入汉字\n\n输入方案在本页的“输入方案”里切换。\n点击工具栏条左侧的 ∨ 展开工具栏：撤销、重做、文本编辑、剪贴板、设置。')
             .fontSize(14)
             .fontColor($r('app.color.color_text_secondary'))
             .lineHeight(22)
