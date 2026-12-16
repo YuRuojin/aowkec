@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="272" height="20" role="img" aria-label="platform: HarmonyOS | license: MIT">
+  <title>platform: HarmonyOS | license: MIT</title>
+  <defs>
+    <clipPath id="platform-clip"><rect width="168" height="20" rx="3" /></clipPath>
+    <clipPath id="license-clip"><rect x="173" width="99" height="20" rx="3" /></clipPath>
+  </defs>
+  <g clip-path="url(#platform-clip)">
+    <rect width="74" height="20" fill="#555555" />
+    <rect x="74" width="94" height="20" fill="#6c757d" />
+  </g>
+  <g clip-path="url(#license-clip)">
+    <rect x="173" width="57" height="20" fill="#555555" />
+    <rect x="230" width="42" height="20" fill="#6c757d" />
+  </g>
+  <g fill="#ffffff" text-anchor="middle" font-family="Verdana, Geneva, DejaVu Sans, sans-serif" font-size="11">
+    <text x="37" y="14.2">platform</text>
+    <text x="121" y="14.2">HarmonyOS</text>
+    <text x="201.5" y="14.2">license</text>
+    <text x="251" y="14.2">MIT</text>
+  </g>
+</svg>

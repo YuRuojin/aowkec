@@ -5,7 +5,7 @@
 <h1 align="center">嗷呜码键盘</h1>
 
 <p align="center">
-  <img src="assets/readme-badges.png" alt="平台与协议" />
+  <img src="assets/readme-badges.svg" alt="平台与协议" />
 </p>
 
 一个鸿蒙原生输入法，照着 fcitx5-android（通常说的“小企鹅”）的输入体验、键盘手势和布局做的，主要用来打虎码，也做了拼音反查。
